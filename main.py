@@ -1,42 +1,26 @@
 # -*- coding: utf-8 -*-
 """
-Star Chat Android - واجهة Kivy (استبدال كامل لواجهات wx)
-الجلسة: دخول/تسجيل عبر Supabase (نفس آلية الويندوز)
-المحادثات: جماعية وخاصة مع Realtime + رد على رسالة + رسائل صوتية
-الصوت: MediaRecorder (أندرويد) بدل sounddevice+ffmpeg
-التحديث: مستودع GitHub + version.json مثل الويندوز، مع تثبيت APK تلقائي
+Star Chat Android - واجهة بعناصر أندرويد الأصلية (pyjnius)
+مبنية خصيصاً لدعم كامل لقارئ الشاشة TalkBack:
+- كل الأزرار والحقول عناصر أندرويد حقيقية تنعرف وتتنقل فيها بلمس وسحب
+- التنبيهات عبر Toast تقرأ تلقائياً، والإعلانات عبر announceForAccessibility
+- اتجاه RTL صحيح والعربية تُعرض بشكل مثالي بدون إعادة تشكيل
+
+الخدمات الخلفية نفسها من نسخة الويندوز (Supabase REST + Realtime + رفع الملفات).
 """
 
 import os
 import time
 import uuid
-import json
 import threading
-
-from kivy.app import App
-from kivy.uix.screenmanager import ScreenManager, Screen
-from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.button import Button
-from kivy.uix.label import Label
-from kivy.uix.textinput import TextInput
-from kivy.uix.scrollview import ScrollView
-from kivy.uix.gridlayout import GridLayout
-from kivy.uix.spinner import Spinner
-from kivy.uix.popup import Popup
-from kivy.clock import Clock
-from kivy.core.window import Window
-from kivy.core.audio import SoundLoader
 
 from starchat_backend import (
     APP_VERSION,
-    extract_file_url as backend_extract_file_url,
-    SUPABASE_URL,
     SUPABASE_KEY,
     SettingsStore,
     set_language,
     get_language,
     TR,
-    display_text,
     login as backend_login,
     signup as backend_signup,
     refresh_session,
@@ -58,103 +42,300 @@ from starchat_backend import (
     voice_download_url,
     upload_file_for_starchat,
     download_file,
-    extract_file_url,
+    extract_file_url as backend_extract_file_url,
     get_message_preview_text,
+    format_file_size,
     format_local_time,
     RealtimeClient,
     check_for_update,
-    download_update_apk,
 )
 
 try:
-    from jnius import autoclass, jarray
+    from jnius import autoclass, PythonJavaClass, java_method, jarray
     from android.permissions import request_permissions, Permission
     from android import activity as android_activity
     ANDROID = True
 except Exception:
-    autoclass = None
-    jarray = None
-    android_activity = None
     ANDROID = False
 
 PICK_FILE_REQUEST_CODE = 4213
 RESULT_OK = -1
 
-
-def dt_call(callback, *args):
-    """استدعاء آمن للواجهة من أي خيط عمل."""
-    Clock.schedule_once(lambda dt: callback(*args), 0)
+J = {}
 
 
-def ui_label(text, **kwargs):
-    return Label(
-        text=display_text(text),
-        halign="left" if get_language() == "en" else "right",
-        **kwargs
-    )
+def load_java():
+    """تحميل كل أصناف Java المطلوبة مرة واحدة."""
+    J["Activity"] = autoclass("org.kivy.android.PythonActivity")
+    J["LinearLayout"] = autoclass("android.widget.LinearLayout")
+    J["ScrollView"] = autoclass("android.widget.ScrollView")
+    J["TextView"] = autoclass("android.widget.TextView")
+    J["Button"] = autoclass("android.widget.Button")
+    J["EditText"] = autoclass("android.widget.EditText")
+    J["Toast"] = autoclass("android.widget.Toast")
+    J["AlertDialogBuilder"] = autoclass("android.app.AlertDialog$Builder")
+    J["View"] = autoclass("android.view.View")
+    J["Gravity"] = autoclass("android.view.Gravity")
+    J["Typeface"] = autoclass("android.graphics.Typeface")
+    J["Color"] = autoclass("android.graphics.Color")
+    J["Intent"] = autoclass("android.content.Intent")
+    J["String"] = autoclass("java.lang.String")
+    J["OpenableColumns"] = autoclass("android.provider.OpenableColumns")
+    J["MediaRecorder"] = autoclass("android.media.MediaRecorder")
+    J["MediaPlayer"] = autoclass("android.media.MediaPlayer")
+    J["DownloadManager"] = autoclass("android.app.DownloadManager")
+    J["DownloadQuery"] = autoclass("android.app.DownloadManager$Query")
+    J["DownloadRequest"] = autoclass("android.app.DownloadManager$Request")
+    J["Environment"] = autoclass("android.os.Environment")
+    J["Uri"] = autoclass("android.net.Uri")
 
 
-def ui_button(text, **kwargs):
-    return Button(text=display_text(text), **kwargs)
+class PyClickListener(PythonJavaClass):
+    """جسر نقرات أندرويد -> بايثون."""
+
+    __javainterfaces__ = ["android/view/View$OnClickListener"]
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    @java_method("(Landroid/view/View;)V")
+    def onClick(self, view):
+        try:
+            self.callback()
+        except Exception:
+            pass
 
 
-def ui_input(hint=None, **kwargs):
-    inp = TextInput(**kwargs)
-    if hint:
-        inp.hint_text = display_text(hint)
-    return inp
+class PyDialogClickListener(PythonJavaClass):
+    """جسر اختيار عنصر من AlertDialog."""
+
+    __javainterfaces__ = ["android/content/DialogInterface$OnClickListener"]
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+
+    @java_method("(Landroid/content/DialogInterface;I)V")
+    def onClick(self, dialog, which):
+        try:
+            self.callback(int(which))
+        except Exception:
+            pass
 
 
-class MessageRow(Button):
-    """زر رسالة مع ارتفاع تلقائي حسب النص."""
+class PyRunnable(PythonJavaClass):
+    """تنفيذ دالة بايثون على خيط الواجهة الرئيسي."""
 
-    def __init__(self, text, msg=None, **kwargs):
-        super().__init__(text=display_text(text), size_hint_y=None, **kwargs)
-        self.msg = msg
-        self.halign = "left" if get_language() == "en" else "right"
-        self.text_size = (Window.width - 48, None)
-        self.bind(texture_size=self._fit_height)
+    __javainterfaces__ = ["java/lang/Runnable"]
 
-    def _fit_height(self, instance, value):
-        self.height = max(44, value[1] + 18)
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    @java_method("()V")
+    def run(self):
+        try:
+            self.fn()
+        except Exception:
+            pass
 
 
-class StarChatApp(App):
+class NativeUI:
 
-    title = f"Star Chat {APP_VERSION}"
-
-    # ========================================================
-    # البناء والجلسة
-    # ========================================================
-
-    def build(self):
-        self.store = SettingsStore(self.user_data_dir)
+    def __init__(self):
+        self.activity = J["Activity"].mActivity
+        self.files_dir = self.activity.getFilesDir().toString()
+        self.store = SettingsStore(self.files_dir)
         set_language(self.store.get("app_language", "ar"))
+
         self.access_token = self.store.get("access_token")
         self.refresh_token = self.store.get("refresh_token")
         self.user_id = self.store.get("user_id")
         self.username = self.store.get("username") or ""
         self.display_name = self.store.get("display_name") or ""
-
         self.api = None
-        self.group_realtime = None
-        self.private_realtime = None
+
+        self.content = None
+        self.status_view = None
+        self.current_tab = "group"
         self.current_friend = None
         self.reply_target = None
+        self.drafts = {}
+        self.friends_data = []
+        self.requests_data = []
+        self.group_messages = []
+        self.private_messages = []
+        self.group_realtime = None
+        self.private_realtime = None
         self.recorder = None
         self.recording = False
         self.rec_seconds = 0
         self.rec_path = None
-        self.poll_timer = None
+        self.player = None
+        self.pixeldrain_input = None
+        self.lang_btn = None
+        self.keep_alive = threading.Event()
 
-        self.root_manager = ScreenManager()
+    # ================= أدوات الواجهة =================
 
+    def rtl(self):
+        return get_language() == "ar"
+
+    def run_on_ui(self, fn):
+        self.activity.runOnUiThread(PyRunnable(fn))
+
+    def announce(self, text):
+        try:
+            view = self.activity.getWindow().getDecorView()
+            view.announceForAccessibility(text)
+        except Exception:
+            pass
+
+    def toast(self, text):
+        try:
+            J["Toast"].makeText(
+                self.activity, text, J["Toast"].LENGTH_SHORT
+            ).show()
+            self.announce(text)
+        except Exception:
+            pass
+
+    def set_status(self, text):
+        def _apply():
+            if self.status_view:
+                self.status_view.setText(text)
+            self.announce(text)
+        self.run_on_ui(_apply)
+
+    def linear(self, vertical=True):
+        layout = J["LinearLayout"](self.activity)
+        orientation = (
+            J["LinearLayout"].VERTICAL if vertical
+            else J["LinearLayout"].HORIZONTAL
+        )
+        layout.setOrientation(orientation)
+        layout.setPadding(dp(8), dp(8), dp(8), dp(8))
+        layout.setLayoutDirection(
+            1 if self.rtl() else 0
+        )
+        return layout
+
+    def params(self, width=-1, height=-2, weight=0.0):
+        lp = J["LinearLayout"].LayoutParams(width, height, weight)
+        lp.setMargins(dp(4), dp(4), dp(4), dp(4))
+        return lp
+
+    def text_view(self, text, big=False, bold=False):
+        view = J["TextView"](self.activity)
+        view.setText(text)
+        size = 22 if big else 16
+        view.setTextSize(int(size))
+        if bold:
+            view.setTypeface(None, J["Typeface"].BOLD)
+        view.setTextAlignment(5 if self.rtl() else 3)  # textEnd / textStart
+        return view
+
+    def button(self, text, on_click, big=False):
+        btn = J["Button"](self.activity)
+        btn.setText(text)
+        btn.setTextSize(int(20 if big else 16))
+        btn.setOnClickListener(PyClickListener(
+            lambda: thread_safe(on_click)
+        ))
+        return btn
+
+    def input(self, hint, password=False, multiline=False):
+        field = J["EditText"](self.activity)
+        field.setHint(hint)
+        field.setTextSize(int(16))
+        if password:
+            field.setInputType(
+                129  # TYPE_CLASS_TEXT | TYPE_TEXT_VARIATION_PASSWORD
+            )
+        elif not multiline:
+            field.setInputType(1)  # TYPE_CLASS_TEXT
+        if self.rtl():
+            field.setTextAlignment(5)
+        return field
+
+    def scroll(self, child=None, weight=1.0):
+        scroll_view = J["ScrollView"](self.activity)
+        scroll_view.setLayoutParams(self.params(-1, -2, weight))
+        if child:
+            scroll_view.addView(child)
+        return scroll_view
+
+    def replace_content(self, builder):
+        """إعادة بناء منطقة المحتوى حسب الشاشة الحالية."""
+        def _apply():
+            self.content.removeAllViews()
+            builder(self.content)
+        self.run_on_ui(_apply)
+
+    def alert(self, title, items, on_pick, mandatory=False):
+        """قائمة حوارية يدعمها TalkBack بالكامل."""
+        builder = J["AlertDialogBuilder"](self.activity)
+        builder.setTitle(title)
+        if items is not None:
+            string_items = jarray("java.lang.String")(items)
+            builder.setItems(
+                string_items,
+                PyDialogClickListener(on_pick),
+            )
+        if not mandatory:
+            builder.setNegativeButton(
+                TR("إغلاق"), PyDialogClickListener(lambda which: None)
+            )
+        builder.setCancelable(not mandatory)
+        dialog = builder.create()
+        dialog.show()
+        return dialog
+
+
+def thread_safe(fn):
+    """تنفيذ عمليات الشبكة خارج خيط الواجهة."""
+    threading.Thread(target=safe_call, args=(fn,), daemon=True).start()
+
+
+def safe_call(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
+def dp(value):
+    return int(value * 1.0)
+
+
+class StarChatNative(NativeUI):
+
+    # ================= دورة الحياة =================
+
+    def start(self):
+        load_java()
+        self.run_on_ui(self.build_root)
         if self.refresh_token:
-            dt_call(lambda: self.set_status(TR("جاري استعادة الجلسة...")))
-            threading.Thread(target=self.try_restore_session, daemon=True).start()
+            threading.Thread(
+                target=self.try_restore_session, daemon=True
+            ).start()
+        threading.Thread(target=self.poll_loop, daemon=True).start()
+        # إبقاء خيط بايثون الرئيسي حياً طوال عمر التطبيق
+        self.keep_alive.wait()
 
-        self.build_login_screen()
-        return self.root_manager
+    def poll_loop(self):
+        while True:
+            time.sleep(20)
+            if not self.api:
+                continue
+            try:
+                if self.current_tab == "group":
+                    self.refresh_group_messages()
+                elif self.current_tab == "chat" and self.current_friend:
+                    self.refresh_private_messages()
+            except Exception:
+                pass
 
     def try_restore_session(self):
         try:
@@ -163,9 +344,12 @@ class StarChatApp(App):
             data = None
         if data and data.get("access_token"):
             self.apply_session(data)
-            dt_call(self.enter_main)
+            self.run_on_ui(self.show_main)
+            self.toast(TR("مرحباً بعودتك!"))
         else:
-            dt_call(lambda: self.set_status(TR("أدخل بيانات الدخول للبدء")))
+            self.run_on_ui(lambda: self.set_status(
+                TR("أدخل بيانات الدخول للبدء")
+            ))
 
     def apply_session(self, data):
         user = data.get("user") or {}
@@ -182,112 +366,115 @@ class StarChatApp(App):
         self.store.set("username", self.username)
         self.store.set("display_name", self.display_name)
 
-    # ========================================================
-    # شاشة الدخول/التسجيل
-    # ========================================================
+    # ================= البنية الرئيسية =================
 
-    def build_login_screen(self):
-        screen = Screen(name="login")
-        root = BoxLayout(orientation="vertical", padding=16, spacing=8)
+    def build_root(self):
+        root = self.linear(vertical=True)
+        self.status_view = self.text_view("", bold=True)
+        self.status_view.setLayoutParams(self.params(-1, -2))
+        root.addView(self.status_view, self.params(-1, -2))
 
-        root.add_widget(ui_label(
+        self.content = self.linear(vertical=True)
+        self.content.setLayoutParams(self.params(-1, -2, 1.0))
+        root.addView(self.content, self.params(-1, -2, 1.0))
+
+        nav = self.linear(vertical=False)
+        nav.setLayoutParams(self.params(-1, -2))
+        for tab, label in (
+            ("group", TR("المحادثات")),
+            ("friends", TR("الأصدقاء")),
+            ("chat", TR("المحادثة الخاصة")),
+            ("settings", TR("الإعدادات")),
+        ):
+            btn = self.button(label, lambda t=tab: self.switch_tab(t))
+            nav.addView(btn, self.params(-2, -2, 1.0))
+        root.addView(nav, self.params(-1, -2))
+
+        self.activity.setContentView(root)
+        self.build_login()
+
+    def build_login(self):
+        self.content.removeAllViews()
+        box = self.linear(vertical=True)
+
+        box.addView(self.text_view(
             f"{TR('مرحباً بك في Star Chat (الإصدار ')}{APP_VERSION})",
-            bold=True, size_hint_y=None, height=36
-        ))
-        self.status_label = ui_label("", size_hint_y=None, height=30)
-        root.add_widget(self.status_label)
+            big=True, bold=True,
+        ), self.params(-1, -2))
 
-        root.add_widget(ui_label(TR("اسم المستخدم أو البريد الإلكتروني"),
-                                 size_hint_y=None, height=26))
-        self.login_identifier = ui_input(
-            hint=TR("اسم المستخدم أو البريد الإلكتروني"), multiline=False,
-            size_hint_y=None, height=44
+        identifier = self.input(TR("اسم المستخدم أو البريد الإلكتروني"))
+        password = self.input(TR("كلمة المرور"), password=True)
+        self.login_identifier = identifier
+        self.login_password = password
+        box.addView(identifier, self.params(-1, -2))
+        box.addView(password, self.params(-1, -2))
+
+        login_btn = self.button(TR("تسجيل الدخول"), self.on_login, big=True)
+        self.login_button = login_btn
+        box.addView(login_btn, self.params(-1, -2))
+
+        box.addView(self.text_view("――――――――――"), self.params(-1, -2))
+
+        self.register_open = False
+        self.btn_register_toggle = self.button(
+            TR("إنشاء حساب جديد"), self.toggle_register
         )
-        root.add_widget(self.login_identifier)
+        box.addView(self.btn_register_toggle, self.params(-1, -2))
 
-        root.add_widget(ui_label(TR("كلمة المرور"), size_hint_y=None, height=26))
-        self.login_password = ui_input(
-            hint=TR("كلمة المرور"), password=True, multiline=False,
-            size_hint_y=None, height=44
-        )
-        root.add_widget(self.login_password)
+        self.register_box = self.linear(vertical=True)
+        self.reg_username = self.input(TR("اسم المستخدم"))
+        self.reg_name = self.input(TR("الاسم الكامل"))
+        self.reg_email = self.input(TR("البريد الإلكتروني"))
+        self.reg_password = self.input(TR("كلمة المرور"), password=True)
+        self.reg_confirm = self.input(TR("تأكيد كلمة المرور"), password=True)
+        reg_submit = self.button(TR("إنشاء الحساب"), self.on_register, big=True)
+        for widget in (
+            self.reg_username, self.reg_name, self.reg_email,
+            self.reg_password, self.reg_confirm,
+        ):
+            self.register_box.addView(widget, self.params(-1, -2))
+        self.register_box.addView(reg_submit, self.params(-1, -2))
 
-        self.login_button = ui_button(TR("تسجيل الدخول"), size_hint_y=None, height=52)
-        self.login_button.bind(on_press=self.on_login_pressed)
-        root.add_widget(self.login_button)
+        scroll = self.scroll(box)
+        self.content.addView(scroll, self.params(-1, -2, 1.0))
+        self.set_status(TR("أدخل بيانات الدخول للبدء"))
 
-        root.add_widget(ui_label("――――――――――――――", size_hint_y=None, height=16))
-        self.btn_show_register = ui_button(
-            TR("إنشاء حساب جديد"), size_hint_y=None, height=44
-        )
-        self.btn_show_register.bind(on_press=self.toggle_register)
-        root.add_widget(self.btn_show_register)
+    def toggle_register(self):
+        self.register_open = not self.register_open
 
-        self.register_box = BoxLayout(orientation="vertical", spacing=6,
-                                      size_hint_y=None, height=0)
-        self.reg_username = ui_input(hint=TR("اسم المستخدم"), multiline=False)
-        self.reg_name = ui_input(hint=TR("الاسم الكامل"), multiline=False)
-        self.reg_email = ui_input(hint=TR("البريد الإلكتروني"), multiline=False)
-        self.reg_password = ui_input(hint=TR("كلمة المرور"), password=True, multiline=False)
-        self.reg_confirm = ui_input(hint=TR("تأكيد كلمة المرور"), password=True, multiline=False)
-        self.register_submit = ui_button(TR("إنشاء الحساب"), size_hint_y=None, height=48)
-        self.register_submit.bind(on_press=self.on_register_pressed)
-        for widget in (self.reg_username, self.reg_name, self.reg_email,
-                       self.reg_password, self.reg_confirm):
-            widget.size_hint_y = None
-            widget.height = 42
-            self.register_box.add_widget(widget)
-        self.register_box.add_widget(self.register_submit)
-        root.add_widget(self.register_box)
+        def _apply():
+            if self.register_open:
+                self.content.addView(self.register_box)
+                self.btn_register_toggle.setText(TR("إخفاء التسجيل"))
+            else:
+                self.content.removeView(self.register_box)
+                self.btn_register_toggle.setText(TR("إنشاء حساب جديد"))
+        self.run_on_ui(_apply)
 
-        screen.add_widget(root)
-        self.root_manager.add_widget(screen)
-        self.login_screen = screen
-
-    def set_status(self, text):
-        try:
-            self.status_label.text = display_text(text)
-        except Exception:
-            pass
-
-    def toggle_register(self, *args):
-        if self.register_box.height > 0:
-            self.register_box.height = 0
-            self.btn_show_register.text = display_text(TR("إنشاء حساب جديد"))
-        else:
-            self.register_box.height = 290
-            self.btn_show_register.text = display_text(TR("إخفاء التسجيل"))
-
-    def on_login_pressed(self, *args):
-        identifier = (self.login_identifier.text or "").strip()
-        password = self.login_password.text or ""
+    def on_login(self):
+        identifier = (self.login_identifier.getText().toString() or "").strip()
+        password = self.login_password.getText().toString() or ""
         if not identifier or not password:
             self.set_status(TR("يرجى إدخال اسم المستخدم أو البريد الإلكتروني وكلمة المرور."))
             return
-        self.login_button.disabled = True
         self.set_status(TR("جاري تسجيل الدخول..."))
 
-        def worker():
+        def work():
             try:
                 data = backend_login(identifier, password)
             except Exception as exc:
-                dt_call(self.on_login_error, str(exc))
+                self.run_on_ui(lambda: self.set_status(str(exc)[:160]))
                 return
             self.apply_session(data)
-            dt_call(self.enter_main)
+            self.run_on_ui(self.show_main)
+        threading.Thread(target=work, daemon=True).start()
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def on_login_error(self, error):
-        self.login_button.disabled = False
-        self.set_status(error)
-
-    def on_register_pressed(self, *args):
-        username = (self.reg_username.text or "").strip()
-        name = (self.reg_name.text or "").strip()
-        email = (self.reg_email.text or "").strip()
-        password = self.reg_password.text or ""
-        confirm = self.reg_confirm.text or ""
+    def on_register(self):
+        username = (self.reg_username.getText().toString() or "").strip()
+        name = (self.reg_name.getText().toString() or "").strip()
+        email = (self.reg_email.getText().toString() or "").strip()
+        password = self.reg_password.getText().toString() or ""
+        confirm = self.reg_confirm.getText().toString() or ""
         if not username or not name or not email or not password:
             self.set_status(TR("يرجى تعبئة جميع الحقول."))
             return
@@ -300,221 +487,426 @@ class StarChatApp(App):
         if password != confirm:
             self.set_status(TR("كلمتا المرور غير متطابقتين."))
             return
-        self.register_submit.disabled = True
         self.set_status(TR("جاري إنشاء الحساب..."))
 
-        def worker():
+        def work():
             try:
                 backend_signup(email, password, username, name)
                 data = backend_login(username, password)
             except Exception as exc:
-                dt_call(lambda: (
-                    setattr(self.register_submit, "disabled", False),
-                    self.set_status(str(exc)),
-                ))
+                self.run_on_ui(lambda: self.set_status(str(exc)[:160]))
                 return
             self.apply_session(data)
-            dt_call(self.enter_main)
+            self.run_on_ui(self.show_main)
+        threading.Thread(target=work, daemon=True).start()
 
-        threading.Thread(target=worker, daemon=True).start()
+    # ================= الشاشة الرئيسية =================
 
-    # ========================================================
-    # الشاشة الرئيسية (جماعية / أصدقاء / خاصة / إعدادات)
-    # ========================================================
-
-    def enter_main(self, *args):
-        self.root_manager.switch_to(self.build_main_screen())
-        dt_call(self.refresh_group_messages)
+    def show_main(self):
+        self.run_on_ui(lambda: self.switch_tab("group"))
+        self.refresh_group_messages()
         self.start_group_realtime()
-        self.start_polling()
-        # فحص التحديثات تلقائياً عند الدخول (نفس آلية نسخة الويندوز)
-        Clock.schedule_once(lambda dt: self.auto_check_update(), 6)
+        self.auto_check_update()
 
-    def build_main_screen(self):
-        screen = Screen(name="main")
-        root = BoxLayout(orientation="vertical", spacing=4, padding=4)
-
-        self.main_status = ui_label("", size_hint_y=None, height=22)
-        root.add_widget(self.main_status)
-
-        self.content_manager = ScreenManager()
-
-        # ---- المحادثة الجماعية ----
-        self.group_screen = Screen(name="group")
-        gs = BoxLayout(orientation="vertical", spacing=4, padding=4)
-        self.group_scroll = ScrollView()
-        self.group_list = GridLayout(cols=1, size_hint_y=None, spacing=4)
-        self.group_list.bind(minimum_height=self.group_list.setter("minimum_height"))
-        self.group_scroll.add_widget(self.group_list)
-        gs.add_widget(self.group_scroll)
-        gs.add_widget(self.build_reply_bar())
-        gs.add_widget(self.build_input_row())
-        self.group_screen.add_widget(gs)
-        self.content_manager.add_widget(self.group_screen)
-
-        # ---- الأصدقاء ----
-        self.friends_screen = Screen(name="friends")
-        self.friends_screen.add_widget(self.build_friends_view())
-        self.content_manager.add_widget(self.friends_screen)
-
-        # ---- المحادثة الخاصة ----
-        self.chat_screen = Screen(name="chat")
-        cs = BoxLayout(orientation="vertical", spacing=4, padding=4)
-        self.chat_title = ui_label("", bold=True, size_hint_y=None, height=30)
-        cs.add_widget(self.chat_title)
-        self.chat_scroll = ScrollView()
-        self.chat_list = GridLayout(cols=1, size_hint_y=None, spacing=4)
-        self.chat_list.bind(minimum_height=self.chat_list.setter("minimum_height"))
-        self.chat_scroll.add_widget(self.chat_list)
-        cs.add_widget(self.chat_scroll)
-        cs.add_widget(self.build_reply_bar())
-        cs.add_widget(self.build_input_row(private=True))
-        self.chat_screen.add_widget(cs)
-        self.content_manager.add_widget(self.chat_screen)
-
-        # ---- الإعدادات ----
-        self.settings_screen = Screen(name="settings")
-        self.settings_screen.add_widget(self.build_settings_view())
-        self.content_manager.add_widget(self.settings_screen)
-
-        root.add_widget(self.content_manager)
-
-        nav = BoxLayout(size_hint_y=None, height=54, spacing=4)
-        for name, label in (
-            ("group", TR("المحادثات")),
-            ("friends", TR("الأصدقاء")),
-            ("chat", TR("المحادثة الخاصة")),
-            ("settings", TR("الإعدادات")),
-        ):
-            btn = ui_button(label)
-            btn.bind(on_press=lambda inst, target=name: self.switch_tab(target))
-            nav.add_widget(btn)
-        root.add_widget(nav)
-
-        screen.add_widget(root)
-        self.root_manager.add_widget(screen)
-        self.main_screen = screen
-        self.current_friend = None
-        return screen
-
-    def switch_tab(self, target):
-        self.content_manager.current = target
-        if target == "friends":
+    def switch_tab(self, tab):
+        self.current_tab = tab
+        if tab == "friends":
+            self.replace_content(self.build_friends)
             self.refresh_friends()
-        elif target == "group":
+        elif tab == "chat":
+            self.replace_content(self.build_chat)
+            self.refresh_private_messages()
+        elif tab == "settings":
+            self.replace_content(self.build_settings)
+        else:
+            self.current_tab = "group"
+            self.replace_content(self.build_group)
             self.refresh_group_messages()
+
+    # ================= المحادثة الجماعية =================
+
+    def build_group(self, container):
+        self.group_list_holder = self.linear(vertical=True)
+        scroll = self.scroll(self.group_list_holder)
+        container.addView(scroll, self.params(-1, -2, 1.0))
+        container.addView(self.build_reply_bar())
+        container.addView(self.build_input_row(private=False))
+        self.render_group_messages()
 
     def build_reply_bar(self):
-        bar = BoxLayout(orientation="horizontal", size_hint_y=None, height=40, spacing=4)
-        self.reply_label = ui_label("", size_hint_y=None, height=40)
-        cancel = ui_button(TR("إلغاء الرد"), size_hint_x=None, width=110,
-                           size_hint_y=None, height=40)
-        cancel.bind(on_press=lambda *a: self.clear_reply())
-        self.cancel_reply_btn = cancel
-        bar.add_widget(self.reply_label)
-        bar.add_widget(cancel)
-        cancel.hide = True
-        self.reply_label.hide = True
-        self._cancel_btn = cancel
+        bar = self.linear(vertical=False)
+        bar.setLayoutParams(self.params(-1, -2))
+        self.reply_view = self.text_view("")
+        bar.addView(self.reply_view, self.params(-1, -2, 1.0))
+        cancel = self.button(TR("إلغاء الرد"), self.clear_reply)
+        self.reply_cancel_view = cancel
+        bar.addView(cancel, self.params(-2, -2))
+        self.update_reply_bar()
         return bar
 
+    def update_reply_bar(self):
+        def _apply():
+            if not self.reply_view:
+                return
+            if self.reply_target:
+                self.reply_view.setText(
+                    f"{TR('الرد على ')}{self.reply_target['name']}: "
+                    f"{self.reply_target['body'][:60]}"
+                )
+                self.reply_cancel_view.setVisibility(J["View"].VISIBLE)
+            else:
+                self.reply_view.setText("")
+                self.reply_cancel_view.setVisibility(J["View"].GONE)
+        self.run_on_ui(_apply)
+
     def build_input_row(self, private=False):
-        row = BoxLayout(orientation="horizontal", size_hint_y=None, height=52, spacing=4)
+        row = self.linear(vertical=False)
+        row.setLayoutParams(self.params(-1, -2))
         if private:
-            self.private_input = ui_input(hint=TR("اكتب رسالة واضغط الإرسال"), multiline=False)
-            self.private_input.bind(on_text_validate=self.send_private_message)
-            row.add_widget(self.private_input)
-            self.private_send = ui_button(TR("إرسال"), size_hint_x=None, width=90)
-            self.private_send.bind(on_press=self.send_private_message)
-            row.add_widget(self.private_send)
+            field = self.input(TR("اكتب رسالة واضغط الإرسال"))
+            self.private_input = field
         else:
-            self.group_input = ui_input(hint=TR("اكتب رسالة واضغط الإرسال"), multiline=False)
-            self.group_input.bind(on_text_validate=self.send_group_message)
-            row.add_widget(self.group_input)
-            self.group_send = ui_button(TR("إرسال"), size_hint_x=None, width=90)
-            self.group_send.bind(on_press=self.send_group_message)
-            row.add_widget(self.group_send)
-        attach = ui_button("📎 ملف", size_hint_x=None, width=100)
-        attach.bind(on_press=self.on_attach_file)
-        row.add_widget(attach)
-        mic = ui_button("🎙 تسجيل", size_hint_x=None, width=110)
-        mic.bind(on_press=self.toggle_recording)
-        row.add_widget(mic)
+            field = self.input(TR("اكتب رسالة واضغط الإرسال"))
+            self.group_input = field
+        row.addView(field, self.params(-1, -2, 1.0))
+        send = self.button(TR("إرسال"), lambda: self.send_message(private))
+        row.addView(send, self.params(-2, -2))
+        attach = self.button("📎", lambda: self.on_attach_file(private))
+        row.addView(attach, self.params(-2, -2))
+        mic = self.button("🎙", self.toggle_recording)
         self.mic_button = mic
+        row.addView(mic, self.params(-2, -2))
         return row
-
-    def set_main_status(self, text):
-        try:
-            self.main_status.text = display_text(text)
-        except Exception:
-            pass
-
-    def start_polling(self):
-        if self.poll_timer:
-            self.poll_timer.cancel()
-        self.poll_timer = Clock.schedule_interval(
-            lambda dt: self.background_refresh(), 20
-        )
-
-    def background_refresh(self):
-        if not self.api:
-            return
-        current = self.content_manager.current
-        if current == "group":
-            self.refresh_group_messages()
-        elif current == "chat" and self.current_friend:
-            self.refresh_private_messages()
-
-    # ========================================================
-    # المحادثة الجماعية
-    # ========================================================
 
     def refresh_group_messages(self, *args):
         if not self.api:
             return
 
-        def worker():
+        def work():
             try:
                 rows = fetch_group_messages(self.api)
-                dt_call(self.render_group_messages, rows)
+                self.group_messages = rows or []
+                self.run_on_ui(self.render_group_messages)
             except Exception as exc:
-                dt_call(self.set_main_status, str(exc)[:120])
+                self.run_on_ui(lambda: self.toast(str(exc)[:120]))
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def render_group_messages(self, rows):
-        self.group_messages = rows or []
-        self.group_list.clear_widgets()
-        sender_names = {}
-        for msg in self.group_messages:
-            sender_id = msg.get("sender_id")
-            if sender_id == self.user_id:
-                sender = TR("أنت")
-            else:
-                sender = sender_names.get(sender_id) or self.get_sender_name(sender_id) or "…"
-                if not sender_names.get(sender_id):
-                    sender_names[sender_id] = sender
-            text = self.format_message_text(msg, sender)
-            row = MessageRow(text, msg=msg)
-            row.bind(on_press=lambda inst, m=msg: self.show_message_actions(
-                m, private=False
-            ))
-            self.group_list.add_widget(row)
-        self.group_scroll.scroll_y = 0
+        threading.Thread(target=work, daemon=True).start()
 
     def get_sender_name(self, sender_id):
-        if not self.api or not sender_id:
-            return None
         try:
             rows = self.api.call("GET", "profiles", {
                 "select": "id,username,display_name",
                 "id": f"eq.{sender_id}",
             })
             if rows:
-                return rows[0].get("display_name") or rows[0].get("username")
+                return (rows[0].get("display_name")
+                        or rows[0].get("username"))
         except Exception:
             pass
-        return None
+        return "؟"
+
+    def render_group_messages(self):
+        if not self.group_list_holder:
+            return
+        keep_draft = ""
+        if getattr(self, "group_input", None):
+            try:
+                keep_draft = self.group_input.getText().toString()
+            except Exception:
+                pass
+        self.group_list_holder.removeAllViews()
+        for msg in self.group_messages:
+            sender = (
+                TR("أنت")
+                if msg.get("sender_id") == self.user_id
+                else self.get_sender_name(msg.get("sender_id"))
+            )
+            text = self.format_message_text(msg, sender)
+            row = self.button(text, lambda m=msg: self.show_message_actions(
+                m, private=False
+            ))
+            self.group_list_holder.addView(row, self.params(-1, -2))
+        if getattr(self, "group_input", None):
+            try:
+                self.group_input.setText(keep_draft)
+            except Exception:
+                pass
+
+    def send_message(self, private):
+        if private:
+            field = getattr(self, "private_input", None)
+        else:
+            field = getattr(self, "group_input", None)
+        if not field:
+            return
+        text = (field.getText().toString() or "").strip()
+        if not text or not self.api:
+            return
+        if private and not self.current_friend:
+            self.toast(TR("اختر صديقاً أولاً."))
+            return
+        field.setText("")
+        reply_payload = self.get_reply_payload()
+        self.clear_reply()
+        friend_id = self.current_friend["friend_id"] if private else None
+
+        def work():
+            try:
+                if private:
+                    send_private_text(self.api, self.user_id, friend_id,
+                                      text, reply_payload or None)
+                    self.refresh_private_messages()
+                else:
+                    send_group_text(self.api, self.user_id, text,
+                                    reply_payload or None)
+                    self.refresh_group_messages()
+                self.toast(TR("تم الإرسال"))
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
+
+        thread_safe(work)
+
+    def start_group_realtime(self):
+        if self.group_realtime:
+            self.group_realtime.stop()
+        self.group_realtime = RealtimeClient(
+            self.access_token,
+            "realtime:public:messages",
+            "messages",
+            on_change=lambda m: self.on_incoming(
+                self.group_messages, self.refresh_group_messages
+            ),
+        )
+        self.group_realtime.start()
+
+    def on_incoming(self, container, refresh):
+        old_count = len(container)
+        refresh()
+        self.announce(TR("رسالة جديدة"))
+
+    # ================= الأصدقاء =================
+
+    def build_friends(self, container):
+        self.friends_holder = self.linear(vertical=True)
+        scroll_friends = self.scroll(self.friends_holder, weight=0.45)
+        container.addView(self.text_view(TR("الأصدقاء المقبولون"), bold=True),
+                          self.params(-1, -2))
+        container.addView(scroll_friends, self.params(-1, -2, 0.45))
+
+        self.requests_holder = self.linear(vertical=True)
+        scroll_requests = self.scroll(self.requests_holder, weight=0.25)
+        container.addView(self.text_view(TR("طلبات الصداقة الواردة"), bold=True),
+                          self.params(-1, -2))
+        container.addView(scroll_requests, self.params(-1, -2, 0.25))
+
+        container.addView(self.text_view(TR("البحث عن أشخاص"), bold=True),
+                          self.params(-1, -2))
+        self.search_term = self.input(TR("اكتب الاسم أو اسم المستخدم"))
+        container.addView(self.search_term, self.params(-1, -2))
+        search_btn = self.button(TR("بحث"), self.on_search)
+        container.addView(search_btn, self.params(-1, -2))
+
+        self.search_holder = self.linear(vertical=True)
+        scroll_search = self.scroll(self.search_holder, weight=0.3)
+        container.addView(scroll_search, self.params(-1, -2, 0.3))
+
+        self.render_friends()
+
+    def refresh_friends(self, *args):
+        if not self.api:
+            return
+
+        def work():
+            try:
+                friends, requests = load_friends_and_requests(
+                    self.api, self.user_id
+                )
+                self.friends_data = friends
+                self.requests_data = requests
+                self.run_on_ui(self.render_friends)
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:120]))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def render_friends(self):
+        if not getattr(self, "friends_holder", None):
+            return
+        self.friends_holder.removeAllViews()
+        for friend in self.friends_data:
+            name = (friend.get("display_name")
+                    or friend.get("username"))
+            btn = self.button(
+                f"👤 {name}",
+                lambda f=friend: self.open_private_chat(f),
+            )
+            self.friends_holder.addView(btn, self.params(-1, -2))
+        if not self.friends_data:
+            self.friends_holder.addView(self.text_view(
+                TR("ليس لديك أصدقاء حالياً.")
+            ), self.params(-1, -2))
+
+        self.requests_holder.removeAllViews()
+        for req in self.requests_data:
+            name = (req.get("display_name")
+                    or req.get("username"))
+            btn = self.button(
+                f"🔔 {name} - {TR('قبول')}",
+                lambda r=req, a=True: self.answer_request(r, "accepted"),
+            )
+            self.requests_holder.addView(btn, self.params(-1, -2))
+            reject = self.button(
+                f"✖ {name} - {TR('رفض')}",
+                lambda r=req: self.answer_request(r, "rejected"),
+            )
+            self.requests_holder.addView(reject, self.params(-1, -2))
+        if not self.requests_data:
+            self.requests_holder.addView(self.text_view(
+                TR("لا توجد طلبات صداقة واردة حالياً.")
+            ), self.params(-1, -2))
+
+    def on_search(self):
+        term = (self.search_term.getText().toString() or "").strip()
+        if len(term) < 2 or not self.api:
+            self.toast(TR("اكتب حرفين على الأقل للبحث."))
+            return
+
+        def work():
+            try:
+                rows = search_users(self.api, self.user_id, term)
+                self.search_data = rows or []
+                self.run_on_ui(self.render_search)
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:120]))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def render_search(self):
+        self.search_holder.removeAllViews()
+        for user in getattr(self, "search_data", []):
+            name = (user.get("display_name") or user.get("username"))
+            uname = user.get("username") or ""
+            btn = self.button(
+                f"👤 {name} ({uname}) - {TR('طلب صداقة')}",
+                lambda u=user: self.add_friend(u),
+            )
+            self.search_holder.addView(btn, self.params(-1, -2))
+        if not getattr(self, "search_data", []):
+            self.search_holder.addView(self.text_view(
+                TR("لا يوجد مستخدمون بهذا الاسم.")
+            ), self.params(-1, -2))
+
+    def add_friend(self, user):
+        def work():
+            try:
+                send_friend_request(self.api, self.user_id, user["id"])
+                self.toast(TR("تم إرسال طلب الصداقة."))
+                self.refresh_friends()
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
+
+        thread_safe(work)
+
+    def answer_request(self, req, status):
+        def work():
+            try:
+                answer_friend_request(self.api, req["id"], status)
+                self.toast(TR("تم قبول طلب الصداقة.")
+                           if status == "accepted" else TR("تم رفض الطلب"))
+                self.refresh_friends()
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
+
+        thread_safe(work)
+
+    # ================= المحادثة الخاصة =================
+
+    def build_chat(self, container):
+        title = self.current_friend and (
+            self.current_friend.get("display_name")
+            or self.current_friend.get("username")
+        ) or TR("اختر صديقاً أولاً.")
+        container.addView(self.text_view(
+            f"{TR('محادثة خاصة مع ')}{title}", bold=True
+        ), self.params(-1, -2))
+        self.chat_list_holder = self.linear(vertical=True)
+        scroll = self.scroll(self.chat_list_holder)
+        container.addView(scroll, self.params(-1, -2, 1.0))
+        container.addView(self.build_reply_bar())
+        container.addView(self.build_input_row(private=True))
+        self.render_private_messages()
+
+    def open_private_chat(self, friend):
+        if self.private_realtime:
+            self.private_realtime.stop()
+            self.private_realtime = None
+        self.current_friend = friend
+        self.reply_target = None
+        self.current_tab = "chat"
+        self.replace_content(self.build_chat)
+        self.refresh_private_messages()
+        self.private_realtime = RealtimeClient(
+            self.access_token,
+            f"realtime:public:private_messages:{self.user_id}",
+            "private_messages",
+            server_filter=f"recipient_id.eq.{self.user_id}",
+            on_change=lambda m: self.on_incoming(
+                self.private_messages, self.refresh_private_messages
+            ),
+        )
+        self.private_realtime.start()
+        self.toast(TR("محادثة خاصة مع ") + (
+            friend.get("display_name") or friend.get("username")
+        ))
+
+    def refresh_private_messages(self, *args):
+        if not self.api or not self.current_friend:
+            return
+        friend_id = self.current_friend["friend_id"]
+
+        def work():
+            try:
+                rows = fetch_private_messages(
+                    self.api, self.user_id, friend_id
+                )
+                self.private_messages = rows or []
+                self.run_on_ui(self.render_private_messages)
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:120]))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def render_private_messages(self):
+        if not getattr(self, "chat_list_holder", None):
+            return
+        keep_draft = ""
+        if getattr(self, "private_input", None):
+            try:
+                keep_draft = self.private_input.getText().toString()
+            except Exception:
+                pass
+        self.chat_list_holder.removeAllViews()
+        for msg in self.private_messages:
+            sender = (
+                TR("أنت")
+                if msg.get("sender_id") == self.user_id
+                else (
+                    self.current_friend.get("display_name")
+                    or self.current_friend.get("username") or "؟"
+                )
+            )
+            text = self.format_message_text(msg, sender)
+            row = self.button(text, lambda m=msg: self.show_message_actions(
+                m, private=True
+            ))
+            self.chat_list_holder.addView(row, self.params(-1, -2))
+        if getattr(self, "private_input", None):
+            try:
+                self.private_input.setText(keep_draft)
+            except Exception:
+                pass
+
+    # ================= عرض/إجراءات الرسائل =================
 
     def format_message_text(self, msg, sender):
         message_type = msg.get("message_type", "text")
@@ -526,10 +918,12 @@ class StarChatApp(App):
             else:
                 content = f"🔊 [{TR('رسالة صوتية')}]"
         elif message_type == "file":
-            file_name = msg.get("file_name") or msg.get("message_text") or "ملف"
+            file_name = (msg.get("file_name")
+                         or msg.get("message_text") or TR("ملف"))
             content = f"📎 {file_name}"
         else:
-            content = msg.get("message_text") or msg.get("body") or ""
+            content = (msg.get("message_text")
+                       or msg.get("body") or "")
         time_text = format_local_time(msg.get("created_at"))
         reply_name = msg.get("reply_to_name") or ""
         if reply_name:
@@ -541,311 +935,297 @@ class StarChatApp(App):
             )
         return f"{sender} [{time_text}]: {content}"
 
-    def send_group_message(self, *args):
-        text = (self.group_input.text or "").strip()
-        if not text or not self.api:
+    def resolve_sender_name(self, msg):
+        if msg.get("sender_id") == self.user_id:
+            return TR("أنت")
+        if self.current_friend and msg.get("sender_id") == self.current_friend.get("friend_id"):
+            return (self.current_friend.get("display_name")
+                    or self.current_friend.get("username") or "؟")
+        return self.get_sender_name(msg.get("sender_id")) or "؟"
+
+    def get_reply_payload(self):
+        if self.reply_target and self.reply_target.get("id"):
+            return {
+                "reply_to_id": self.reply_target["id"],
+                "reply_to_name": self.reply_target["name"],
+                "reply_to_body": self.reply_target["body"],
+            }
+        return {}
+
+    def clear_reply(self):
+        self.reply_target = None
+        self.update_reply_bar()
+
+    def show_message_actions(self, msg, private=False):
+        options = []
+        callbacks = []
+
+        def add(label, fn):
+            options.append(label)
+            callbacks.append(fn)
+
+        add(TR("رد على الرسالة"), lambda: self.start_reply(msg))
+        if msg.get("reply_to_id"):
+            add(TR("الانتقال إلى الرسالة الأصلية"),
+                lambda: self.jump_to_original(msg))
+        content = msg.get("message_text") or msg.get("body") or ""
+        if content:
+            add(TR("نسخ النص"), lambda: self.copy_text(content))
+        if msg.get("message_type") == "voice":
+            add(TR("استماع إلى الرسالة الصوتية"),
+                lambda: self.play_voice(msg))
+        if msg.get("message_type") == "file":
+            add(TR("تنزيل الملف"), lambda: self.download_file_message(msg))
+        if private:
+            add(TR("حذف لدي"), lambda: self.delete_message(msg, everyone=False))
+            if msg.get("sender_id") == self.user_id:
+                add(TR("حذف للجميع"),
+                    lambda: self.delete_message(msg, everyone=True))
+
+        def on_pick(index):
+            if 0 <= index < len(callbacks):
+                thread_safe(callbacks[index])
+
+        self.alert(TR("الرسائل"), options, on_pick)
+
+    def start_reply(self, msg):
+        preview = get_message_preview_text(msg)
+        self.reply_target = {
+            "id": msg.get("id"),
+            "name": self.resolve_sender_name(msg),
+            "body": preview[:120],
+        }
+        self.update_reply_bar()
+        self.toast(TR("الرد على ") + self.reply_target["name"])
+
+    def jump_to_original(self, msg):
+        """الانتقال للرسالة الأصلية: البحث عنها بالقائمة الحالية والإعلان عنها."""
+        reply_id = msg.get("reply_to_id")
+        if not reply_id:
             return
-        self.group_input.text = ""
-        reply_payload = dict(self.get_reply_payload())
-        dt_call(self.clear_reply)
-
-        def worker():
-            try:
-                send_group_text(self.api, self.user_id, text, reply_payload or None)
-                dt_call(self.refresh_group_messages)
-                dt_call(self.set_main_status, TR("تم الإرسال"))
-            except Exception as exc:
-                dt_call(self.set_main_status, str(exc)[:200])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def start_group_realtime(self):
-        if self.group_realtime:
-            self.group_realtime.stop()
-        self.group_realtime = RealtimeClient(
-            self.access_token,
-            "realtime:public:messages",
-            "messages",
-            on_change=lambda m: dt_call(self.refresh_group_messages),
-            on_status=lambda s: dt_call(self.set_main_status, s),
+        current = (
+            self.private_messages
+            if self.current_tab == "chat"
+            else self.group_messages
         )
-        self.group_realtime.start()
+        original = next(
+            (m for m in current if m.get("id") == reply_id), None
+        )
+        if original is None:
+            self.toast(TR("رابط الملف غير موجود."))
+            return
+        sender = self.resolve_sender_name(original)
+        text = self.format_message_text(original, sender)
+        self.announce(text)
 
-    # ========================================================
-    # الأصدقاء
-    # ========================================================
+    def copy_text(self, text):
+        try:
+            ClipboardManager = autoclass(
+                "android.content.ClipboardManager"
+            )
+            ClipData = autoclass("android.content.ClipData")
+            manager = self.activity.getSystemService(
+                self.activity.CLIPBOARD_SERVICE
+            )
+            manager.setPrimaryClip(
+                ClipData.newPlainText("text", text)
+            )
+            self.toast(TR("تم النسخ"))
+        except Exception:
+            pass
 
-    def build_friends_view(self):
-        root = BoxLayout(orientation="vertical", spacing=6, padding=6)
+    def delete_message(self, msg, everyone=False):
+        message_id = msg.get("id")
+        if not message_id or not self.current_friend:
+            return
 
-        root.add_widget(ui_label(TR("الأصدقاء المقبولون"), bold=True,
-                                 size_hint_y=None, height=28))
-        self.friends_scroll = ScrollView(size_hint_y=0.35)
-        self.friends_list = GridLayout(cols=1, size_hint_y=None, spacing=3)
-        self.friends_list.bind(minimum_height=self.friends_list.setter("minimum_height"))
-        self.friends_scroll.add_widget(self.friends_list)
-        root.add_widget(self.friends_scroll)
+        def work():
+            try:
+                response = (
+                    delete_private_for_everyone(self.api, message_id)
+                    if everyone
+                    else delete_private_for_me(self.api, message_id)
+                )
+                if response.status_code not in (200, 204):
+                    raise Exception(response.text[:160])
+                self.toast(TR("تم الحذف"))
+                self.refresh_private_messages()
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
 
-        root.add_widget(ui_label(TR("طلبات الصداقة الواردة"), bold=True,
-                                 size_hint_y=None, height=28))
-        self.requests_scroll = ScrollView(size_hint_y=0.2)
-        self.requests_list = GridLayout(cols=1, size_hint_y=None, spacing=3)
-        self.requests_list.bind(minimum_height=self.requests_list.setter("minimum_height"))
-        self.requests_scroll.add_widget(self.requests_list)
-        root.add_widget(self.requests_scroll)
+        thread_safe(work)
 
-        root.add_widget(ui_label(TR("البحث عن أشخاص"), bold=True,
-                                 size_hint_y=None, height=28))
-        search_row = BoxLayout(size_hint_y=None, height=44, spacing=4)
-        self.search_input = ui_input(hint=TR("اكتب الاسم أو اسم المستخدم"), multiline=False)
-        self.search_input.bind(on_text_validate=self.on_search)
-        search_row.add_widget(self.search_input)
-        search_btn = ui_button(TR("بحث"), size_hint_x=None, width=90)
-        search_btn.bind(on_press=self.on_search)
-        search_row.add_widget(search_btn)
-        root.add_widget(search_row)
+    # ================= الرسائل الصوتية =================
 
-        self.search_scroll = ScrollView(size_hint_y=0.35)
-        self.search_list = GridLayout(cols=1, size_hint_y=None, spacing=3)
-        self.search_list.bind(minimum_height=self.search_list.setter("minimum_height"))
-        self.search_scroll.add_widget(self.search_list)
-        root.add_widget(self.search_scroll)
+    def toggle_recording(self):
+        if self.recording:
+            self.stop_recording()
+        else:
+            try:
+                request_permissions(
+                    [Permission.RECORD_AUDIO],
+                    lambda results: thread_safe(self.start_recording),
+                )
+            except Exception:
+                self.start_recording()
 
-        self.friends_data = []
-        self.requests_data = []
-        self.search_data = []
-        return root
+    def start_recording(self):
+        if self.recording:
+            return
+        try:
+            path = os.path.join(
+                self.files_dir, f"voice_{uuid.uuid4().hex[:8]}.m4a"
+            )
+            recorder = J["MediaRecorder"]()
+            recorder.setAudioSource(1)
+            recorder.setOutputFormat(2)
+            recorder.setAudioEncoder(3)
+            recorder.setAudioSamplingRate(44100)
+            recorder.setAudioEncodingBitRate(96000)
+            recorder.setAudioChannels(1)
+            recorder.setOutputFile(path)
+            recorder.prepare()
+            recorder.start()
+            self.recorder = recorder
+            self.rec_path = path
+            self.recording = True
+            self.rec_seconds = 0
+            self.toast(TR("جاري التسجيل: ") + "00:00")
 
-    def refresh_friends(self, *args):
+            def tick():
+                while self.recording:
+                    time.sleep(1)
+                    self.rec_seconds += 1
+                    self.announce(
+                        f"{TR('جاري التسجيل: ')}"
+                        f"{self.rec_seconds // 60:02d}:{self.rec_seconds % 60:02d}"
+                    )
+
+            self.rec_tick_thread = threading.Thread(target=tick, daemon=True)
+            self.rec_tick_thread.start()
+        except Exception as exc:
+            self.run_on_ui(lambda: self.toast(
+                f"{TR('تعذر تشغيل الميكروفون:')} {str(exc)[:100]}"
+            ))
+
+    def stop_recording(self):
+        if not self.recording:
+            return
+        self.recording = False
+        try:
+            self.recorder.stop()
+            self.recorder.release()
+        except Exception:
+            pass
+        self.recorder = None
+        if self.rec_seconds < 1 or not os.path.exists(self.rec_path):
+            self.toast(TR("مدة التسجيل صفر."))
+            return
         if not self.api:
             return
+        is_private = self.current_tab == "chat" and self.current_friend
+        reply_payload = self.get_reply_payload()
+        self.clear_reply()
+        path = self.rec_path
+        friend_id = self.current_friend["friend_id"] if is_private else None
+        storage_path = f"voice/{int(time.time())}_{uuid.uuid4().hex[:8]}.m4a"
+        self.toast(TR("جاري تجهيز الرسالة الصوتية وإرسالها..."))
 
-        def worker():
+        def work():
             try:
-                friends, requests = load_friends_and_requests(self.api, self.user_id)
-                dt_call(self.render_friends, friends, requests)
+                upload_voice_to_supabase(self.access_token, path, storage_path)
+                payload = voice_message_payload(
+                    self.user_id, storage_path, "audio/mp4", 44100, 1,
+                    self.rec_seconds * 1000,
+                    recipient_id=friend_id,
+                    reply_payload=reply_payload or None,
+                )
+                table = "private_messages" if is_private else "messages"
+                self.api.call("POST", table, {}, payload,
+                              "return=representation")
+                self.toast(TR("تم إرسال الرسالة الصوتية"))
+                if is_private:
+                    self.refresh_private_messages()
+                else:
+                    self.refresh_group_messages()
             except Exception as exc:
-                dt_call(self.set_main_status, str(exc)[:120])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def render_friends(self, friends, requests):
-        self.friends_data = friends
-        self.requests_data = requests
-        self.friends_list.clear_widgets()
-        for friend in friends:
-            name = friend.get("display_name") or friend.get("username")
-            btn = ui_button(f"👤 {name}", size_hint_y=None, height=48)
-            btn.bind(on_press=lambda inst, f=friend: self.open_private_chat(f))
-            self.friends_list.add_widget(btn)
-        if not friends:
-            self.friends_list.add_widget(
-                ui_label(TR("ليس لديك أصدقاء حالياً."), size_hint_y=None, height=44)
-            )
-        self.requests_list.clear_widgets()
-        for req in requests:
-            name = req.get("display_name") or req.get("username")
-            row = BoxLayout(size_hint_y=None, height=48, spacing=4)
-            label = ui_label(f"🔔 {name}", size_hint_y=None, height=48)
-            accept = ui_button(TR("قبول"), size_hint_x=None, width=90,
-                               size_hint_y=None, height=48)
-            accept.bind(on_press=lambda inst, r=req: self.answer_request(r, "accepted"))
-            reject = ui_button(TR("رفض"), size_hint_x=None, width=90,
-                               size_hint_y=None, height=48)
-            reject.bind(on_press=lambda inst, r=req: self.answer_request(r, "rejected"))
-            row.add_widget(label)
-            row.add_widget(accept)
-            row.add_widget(reject)
-            self.requests_list.add_widget(row)
-        if not requests:
-            self.requests_list.add_widget(
-                ui_label(TR("لا توجد طلبات صداقة واردة حالياً."),
-                         size_hint_y=None, height=44)
-            )
-
-    def on_search(self, *args):
-        term = (self.search_input.text or "").strip()
-        if len(term) < 2 or not self.api:
-            return
-
-        def worker():
-            try:
-                rows = search_users(self.api, self.user_id, term)
-                dt_call(self.render_search, rows)
-            except Exception as exc:
-                dt_call(self.set_main_status, str(exc)[:120])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def render_search(self, rows):
-        self.search_data = rows or []
-        self.search_list.clear_widgets()
-        for user in self.search_data:
-            name = user.get("display_name") or user.get("username")
-            uname = user.get("username") or ""
-            btn = ui_button(f"👤 {name} ({uname})", size_hint_y=None, height=48)
-            btn.bind(on_press=lambda inst, u=user: self.add_friend(u))
-            self.search_list.add_widget(btn)
-        if not self.search_data:
-            self.search_list.add_widget(
-                ui_label(TR("لا يوجد مستخدمون بهذا الاسم."),
-                         size_hint_y=None, height=44)
-            )
-
-    def add_friend(self, user):
-        def worker():
-            try:
-                send_friend_request(self.api, self.user_id, user["id"])
-                dt_call(lambda: self.set_main_status(TR("تم إرسال طلب الصداقة.")))
-                dt_call(self.refresh_friends)
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def answer_request(self, req, status):
-        def worker():
-            try:
-                answer_friend_request(self.api, req["id"], status)
-                dt_call(self.refresh_friends)
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    # ========================================================
-    # المحادثة الخاصة
-    # ========================================================
-
-    def open_private_chat(self, friend):
-        if self.private_realtime:
-            self.private_realtime.stop()
-            self.private_realtime = None
-        self.current_friend = friend
-        self.reply_target = None
-        self.chat_title.text = display_text(
-            f"{TR('محادثة خاصة مع ')}{friend.get('display_name') or friend.get('username')}"
-        )
-        self.content_manager.current = "chat"
-        self.refresh_private_messages()
-        self.private_realtime = RealtimeClient(
-            self.access_token,
-            f"realtime:public:private_messages:{self.user_id}",
-            "private_messages",
-            server_filter=f"recipient_id.eq.{self.user_id}",
-            on_change=lambda m: dt_call(self.refresh_private_messages),
-            on_status=lambda s: dt_call(self.set_main_status, s),
-        )
-        self.private_realtime.start()
-
-    def refresh_private_messages(self, *args):
-        if not self.api or not self.current_friend:
-            return
-        friend_id = self.current_friend["friend_id"]
-
-        def worker():
-            try:
-                rows = fetch_private_messages(self.api, self.user_id, friend_id)
-                dt_call(self.render_private_messages, rows)
-            except Exception as exc:
-                dt_call(self.set_main_status, str(exc)[:120])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def render_private_messages(self, rows):
-        self.private_messages = rows or []
-        self.chat_list.clear_widgets()
-        for msg in self.private_messages:
-            sender_id = msg.get("sender_id")
-            if sender_id == self.user_id:
-                sender = TR("أنت")
-            else:
-                sender = (self.current_friend.get("display_name")
-                          or self.current_friend.get("username") or "?")
-            text = self.format_message_text(msg, sender)
-            row = MessageRow(text, msg=msg)
-            row.bind(on_press=lambda inst, m=msg: self.show_message_actions(
-                m, private=True
-            ))
-            self.chat_list.add_widget(row)
-        self.chat_scroll.scroll_y = 0
-
-    def send_private_message(self, *args):
-        text = (self.private_input.text or "").strip()
-        if not text or not self.api or not self.current_friend:
-            return
-        self.private_input.text = ""
-        reply_payload = dict(self.get_reply_payload())
-        dt_call(self.clear_reply)
-        friend_id = self.current_friend["friend_id"]
-
-        def worker():
-            try:
-                send_private_text(self.api, self.user_id, friend_id,
-                                  text, reply_payload or None)
-                dt_call(self.refresh_private_messages)
-                dt_call(self.set_main_status, TR("تم الإرسال"))
-            except Exception as exc:
-                dt_call(self.set_main_status, str(exc)[:200])
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    # ========================================================
-    # إرفاق الملفات (Storage Access Framework - مثل الويندوز تماماً)
-    # ========================================================
-
-    def on_attach_file(self, *args):
-        if not ANDROID or not self.api:
-            self.set_main_status(TR("الإرفاق متاح على أندرويد بعد تسجيل الدخول"))
-            return
-        try:
-            Intent = autoclass("android.content.Intent")
-            String = autoclass("java.lang.String")
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-
-            def on_result(request_code, result_code, intent):
-                if request_code != PICK_FILE_REQUEST_CODE:
-                    return
-                if result_code != RESULT_OK or intent is None:
-                    return
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
+            finally:
                 try:
-                    uri = intent.getData()
+                    os.unlink(path)
                 except Exception:
-                    uri = None
-                if uri is not None:
-                    Clock.schedule_once(lambda dt: self.copy_picked_uri(uri), 0)
+                    pass
 
-            android_activity.bind(on_activity_result=on_result)
+        thread_safe(work)
 
-            chooser_intent = Intent.createChooser(
+    def play_voice(self, msg):
+        storage_path = msg.get("voice_storage_path")
+        if not storage_path:
+            self.toast(TR("ملف الرسالة الصوتية غير موجود."))
+            return
+        url = voice_download_url(storage_path)
+        dest = os.path.join(self.files_dir, f"play_{uuid.uuid4().hex[:8]}.audio")
+        self.toast(TR("جاري تحميل الرسالة الصوتية..."))
+
+        def work():
+            try:
+                download_file(url, dest, extra_headers={
+                    "apikey": SUPABASE_KEY,
+                    "Authorization": f"Bearer {self.access_token}",
+                })
+                self.run_on_ui(lambda: self.start_playing(dest))
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
+
+        thread_safe(work)
+
+    def start_playing(self, path):
+        try:
+            if self.player:
+                try:
+                    self.player.release()
+                except Exception:
+                    pass
+            player = J["MediaPlayer"]()
+            player.setDataSource(path)
+            player.prepare()
+            player.start()
+            self.player = player
+            self.toast(TR("جاري تشغيل الرسالة الصوتية..."))
+        except Exception as exc:
+            self.toast(str(exc)[:160])
+
+    # ================= إرفاق الملفات =================
+
+    def on_attach_file(self, private=False):
+        if not self.api:
+            self.toast(TR("الإرفاق متاح بعد تسجيل الدخول"))
+            return
+        self.attach_private = private
+        try:
+            Intent = J["Intent"]
+            chooser = Intent.createChooser(
                 Intent(Intent.ACTION_GET_CONTENT).setType("*/*"),
-                String("اختر ملفاً للإرفاق"),
+                J["String"]("اختر ملفاً للإرفاق"),
             )
-            PythonActivity.mActivity.startActivityForResult(
-                chooser_intent, PICK_FILE_REQUEST_CODE
+            self.activity.startActivityForResult(
+                chooser, PICK_FILE_REQUEST_CODE
             )
         except Exception as exc:
-            self.set_main_status(f"{TR('فشل فتح منتقي الملفات')}: {str(exc)[:100]}")
+            self.toast(f"{TR('فشل فتح منتقي الملفات')}: {str(exc)[:100]}")
 
-    def copy_picked_uri(self, uri):
+    def handle_picked_uri(self, uri):
         try:
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            OpenableColumns = autoclass("android.provider.OpenableColumns")
-            resolver = PythonActivity.mActivity.getContentResolver()
-
+            resolver = self.activity.getContentResolver()
             file_name = None
-            file_size = -1
             try:
                 cursor = resolver.query(uri, None, None, None, None)
                 if cursor is not None and cursor.moveToFirst():
                     name_idx = cursor.getColumnIndex(
-                        OpenableColumns.DISPLAY_NAME
+                        J["OpenableColumns"].DISPLAY_NAME
                     )
                     if name_idx >= 0:
                         file_name = cursor.getString(name_idx)
-                    size_idx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if size_idx >= 0:
-                        file_size = cursor.getLong(size_idx)
                     cursor.close()
             except Exception:
                 pass
@@ -853,8 +1233,7 @@ class StarChatApp(App):
                 file_name = f"file_{uuid.uuid4().hex[:6]}"
 
             local_path = os.path.join(
-                self.user_data_dir,
-                f"attach_{uuid.uuid4().hex[:6]}_{file_name}"
+                self.files_dir, f"attach_{uuid.uuid4().hex[:6]}_{file_name}"
             )
             stream = resolver.openInputStream(uri)
             with open(local_path, "wb") as out:
@@ -868,27 +1247,25 @@ class StarChatApp(App):
                 stream.close()
             except Exception:
                 pass
-
-            real_size = os.path.getsize(local_path)
-            self.upload_attachment(local_path, file_name, real_size)
+            self.upload_attachment(local_path, file_name,
+                                   os.path.getsize(local_path))
         except Exception as exc:
-            self.set_main_status(f"{TR('فشل رفع الملف')}:\n{str(exc)[:160]}")
+            self.run_on_ui(lambda: self.toast(
+                f"{TR('فشل رفع الملف')}: {str(exc)[:160]}"
+            ))
 
     def upload_attachment(self, local_path, file_name, file_size):
-        is_private = self.content_manager.current == "chat"
-        if is_private and not self.current_friend:
+        is_private = self.attach_private and self.current_friend
+        if self.attach_private and not self.current_friend:
+            self.toast(TR("اختر صديقاً أولاً."))
             return
-        self.set_main_status(
-            f"{TR('جاري رفع الملف: ')}{file_name} ({format_file_size(file_size)})"
-        )
-        reply_payload = dict(self.get_reply_payload())
-        dt_call(self.clear_reply)
+        self.toast(f"{TR('جاري رفع الملف: ')}{file_name}")
+        reply_payload = self.get_reply_payload()
+        self.clear_reply()
         access_token = self.access_token
-        friend_id = (
-            self.current_friend["friend_id"] if is_private else None
-        )
+        friend_id = self.current_friend["friend_id"] if is_private else None
 
-        def worker():
+        def work():
             try:
                 url, service, zipped = upload_file_for_starchat(
                     local_path, access_token=access_token
@@ -912,25 +1289,25 @@ class StarChatApp(App):
                     table = "messages"
                 self.api.call("POST", table, {}, payload,
                               "return=representation")
-                dt_call(self.set_main_status, TR("تم إرسال الملف بنجاح"))
+                self.toast(TR("تم إرسال الملف بنجاح"))
                 if is_private:
-                    dt_call(self.refresh_private_messages)
+                    self.refresh_private_messages()
                 else:
-                    dt_call(self.refresh_group_messages)
+                    self.refresh_group_messages()
             except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
             finally:
                 try:
                     os.unlink(local_path)
                 except Exception:
                     pass
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread_safe(work)
 
     def download_file_message(self, msg):
         url = backend_extract_file_url(msg.get("file_url"))
         if not url:
-            self.set_main_status(TR("رابط الملف غير موجود."))
+            self.toast(TR("رابط الملف غير موجود."))
             return
         file_name = msg.get("file_name") or "ملف"
         extra_headers = None
@@ -939,504 +1316,243 @@ class StarChatApp(App):
                 "apikey": SUPABASE_KEY,
                 "Authorization": f"Bearer {self.access_token}",
             }
-        try:
-            PythonActivity = autoclass("org.kivy.android.PythonActivity")
-            dest_dir = PythonActivity.mActivity.getExternalFilesDir(None)
-            dest = os.path.join(
-                dest_dir.toString(), "Downloads", file_name
-            )
-        except Exception:
-            dest = os.path.join(self.user_data_dir, file_name)
-        self.set_main_status(TR("جاري تنزيل الملف..."))
+        dest = os.path.join(self.files_dir, "Downloads", file_name)
+        self.toast(TR("جاري تنزيل الملف..."))
 
-        def worker():
+        def work():
             try:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 download_file(url, dest, extra_headers=extra_headers)
-                dt_call(lambda: self.set_main_status(
-                    f"{TR('تم تنزيل الملف إلى:')}\n{dest}"
-                ))
+                self.toast(f"{TR('تم تنزيل الملف إلى:')} {dest}")
             except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread_safe(work)
 
-    # ========================================================
-    # الرد على رسالة
-    # ========================================================
+    # ================= الإعدادات + التحديثات =================
 
-    def get_reply_payload(self):
-        if self.reply_target and self.reply_target.get("id"):
-            return {
-                "reply_to_id": self.reply_target["id"],
-                "reply_to_name": self.reply_target["name"],
-                "reply_to_body": self.reply_target["body"],
-            }
-        return {}
+    def build_settings(self, container):
+        container.addView(self.text_view(
+            f"{TR('المستخدم: ')}{self.username or self.display_name}",
+            big=True, bold=True,
+        ), self.params(-1, -2))
 
-    def clear_reply(self, *args):
-        self.reply_target = None
-        try:
-            self.reply_label.text = ""
-            self.reply_label.hide = True
-            self._cancel_btn.hide = True
-        except Exception:
-            pass
-
-    def start_reply(self, msg):
-        preview = get_message_preview_text(msg)
-        name = self.resolve_sender_name(msg)
-        self.reply_target = {
-            "id": msg.get("id"),
-            "name": name,
-            "body": preview[:120],
-        }
-        self.reply_label.text = display_text(
-            f"{TR('الرد على ')}{name}: {preview[:60]}"
+        self.lang_btn = self.button(
+            f"{TR('اللغة')}: "
+            + ("العربية" if get_language() == "ar" else "English"),
+            self.toggle_language,
         )
-        self.reply_label.hide = False
-        self._cancel_btn.hide = False
+        container.addView(self.lang_btn, self.params(-1, -2))
 
-    def resolve_sender_name(self, msg):
-        if msg.get("sender_id") == self.user_id:
-            return TR("أنت")
-        if self.current_friend and msg.get("sender_id") == self.current_friend.get("friend_id"):
-            return (self.current_friend.get("display_name")
-                    or self.current_friend.get("username") or "?")
-        return self.get_sender_name(msg.get("sender_id")) or "?"
-
-    def show_message_actions(self, msg, private=False):
-        options = []
-
-        options.append((TR("رد على الرسالة"), lambda: self.start_reply(msg)))
-
-        content = msg.get("message_text") or msg.get("body") or ""
-        if content:
-            options.append((TR("نسخ النص"), lambda: self.copy_text(content)))
-
-        if msg.get("message_type") == "voice":
-            options.append((TR("استماع إلى الرسالة الصوتية"),
-                            lambda: self.play_voice(msg)))
-        if msg.get("message_type") == "file":
-            options.append((TR("تنزيل الملف"),
-                            lambda: self.download_file_message(msg)))
-
-        if private and msg.get("sender_id") == self.user_id:
-            options.append((TR("حذف للجميع"), lambda: self.delete_message(msg, everyone=True)))
-        if private:
-            options.append((TR("حذف لدي"), lambda: self.delete_message(msg, everyone=False)))
-
-        box = BoxLayout(orientation="vertical", spacing=6, padding=6)
-        popup = Popup(title=display_text(TR("الرسائل")),
-                      content=box, size_hint=(0.85, 0.6))
-        for label, callback in options:
-            btn = ui_button(label, size_hint_y=None, height=48)
-            btn.bind(on_press=lambda inst, cb=callback: (
-                popup.dismiss(),
-                Clock.schedule_once(lambda dt: cb(), 0),
-            ))
-            box.add_widget(btn)
-        close = ui_button(TR("إغلاق"), size_hint_y=None, height=48)
-        close.bind(on_press=lambda inst: popup.dismiss())
-        box.add_widget(close)
-        popup.open()
-
-    def copy_text(self, text):
-        try:
-            from kivy.core.clipboard import Clipboard
-            Clipboard.copy(text)
-            self.set_main_status(TR("تم النسخ"))
-        except Exception:
-            pass
-
-    def delete_message(self, msg, everyone=False):
-        message_id = msg.get("id")
-        if not message_id or not self.current_friend:
-            return
-
-        def worker():
-            try:
-                response = (
-                    delete_private_for_everyone(self.api, message_id)
-                    if everyone
-                    else delete_private_for_me(self.api, message_id)
-                )
-                if response.status_code not in (200, 204):
-                    raise Exception(response.text[:200])
-                dt_call(self.refresh_private_messages)
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    # ========================================================
-    # الرسائل الصوتية (MediaRecorder بدل ffmpeg+sounddevice)
-    # ========================================================
-
-    def request_mic_permission(self, on_granted):
-        if not ANDROID:
-            dt_call(self.set_main_status, TR("التسجيل متاح على أندرويد فقط"))
-            return
-        try:
-            request_permissions(
-                [Permission.RECORD_AUDIO],
-                lambda results: dt_call(self.after_mic_permission, list(results), on_granted),
-            )
-        except Exception:
-            Clock.schedule_once(lambda dt: on_granted(), 0)
-
-    def after_mic_permission(self, results, on_granted):
-        on_granted()
-
-    def toggle_recording(self, *args):
-        if self.recording:
-            self.stop_recording()
-        else:
-            self.request_mic_permission(lambda: Clock.schedule_once(
-                lambda dt: self.start_recording(), 0
-            ))
-
-    def start_recording(self):
-        if self.recording:
-            return
-        try:
-            self.rec_path = os.path.join(
-                self.user_data_dir,
-                f"voice_{uuid.uuid4().hex[:8]}.m4a"
-            )
-            MediaRecorder = autoclass("android.media.MediaRecorder")
-            recorder = MediaRecorder()
-            recorder.setAudioSource(1)          # MIC
-            recorder.setOutputFormat(2)         # MPEG_4
-            recorder.setAudioEncoder(3)         # AAC
-            recorder.setAudioSamplingRate(44100)
-            recorder.setAudioEncodingBitRate(96000)
-            recorder.setAudioChannels(1)
-            recorder.setOutputFile(self.rec_path)
-            recorder.prepare()
-            recorder.start()
-            self.recorder = recorder
-            self.recording = True
-            self.rec_seconds = 0
-            self.mic_button.text = display_text("⏹ إيقاف وإرسال")
-            self.rec_timer = Clock.schedule_interval(self.rec_tick, 1)
-        except Exception as exc:
-            self.set_main_status(f"{TR('تعذر تشغيل الميكروفون:')}\n{str(exc)[:100]}")
-
-    def rec_tick(self, dt):
-        self.rec_seconds += 1
-        self.set_main_status(
-            f"{TR('جاري التسجيل: ')}{self.rec_seconds // 60:02d}:{self.rec_seconds % 60:02d}"
+        container.addView(self.text_view("Pixeldrain - " + TR("مفتاح API")),
+                          self.params(-1, -2))
+        self.pixeldrain_input = self.input(TR("مفتاح API"))
+        self.pixeldrain_input.setText(
+            self.store.get("pixeldrain_api_key") or ""
         )
+        container.addView(self.pixeldrain_input, self.params(-1, -2))
+        save_key = self.button(TR("حفظ"), self.save_pixeldrain_key)
+        container.addView(save_key, self.params(-1, -2))
 
-    def stop_recording(self, *args):
-        if not self.recording:
-            return
-        try:
-            self.rec_timer.cancel()
-        except Exception:
-            pass
-        self.recording = False
-        try:
-            self.recorder.stop()
-            self.recorder.release()
-        except Exception:
-            pass
-        self.recorder = None
-        self.mic_button.text = display_text("🎙 تسجيل")
-        duration_ms = self.rec_seconds * 1000
-        if self.rec_seconds < 1 or not os.path.exists(self.rec_path):
-            self.set_main_status(TR("مدة التسجيل صفر."))
-            return
-        if not self.api:
-            return
-        is_private = self.content_manager.current == "chat"
-        if is_private and not self.current_friend:
-            return
-        self.set_main_status(TR("جاري تجهيز الرسالة الصوتية وإرسالها..."))
-        reply_payload = dict(self.get_reply_payload())
-        dt_call(self.clear_reply)
-        path = self.rec_path
-        friend_id = self.current_friend["friend_id"] if is_private else None
-        storage_path = f"voice/{int(time.time())}_{uuid.uuid4().hex[:8]}.m4a"
-
-        def worker():
-            try:
-                upload_voice_to_supabase(self.access_token, path, storage_path)
-                payload = voice_message_payload(
-                    self.user_id, storage_path, "audio/mp4", 44100, 1,
-                    duration_ms, recipient_id=friend_id,
-                    reply_payload=reply_payload or None,
-                )
-                table = "private_messages" if is_private else "messages"
-                self.api.call("POST", table, {}, payload, "return=representation")
-                dt_call(self.set_main_status, TR("تم إرسال الرسالة الصوتية"))
-                if is_private:
-                    dt_call(self.refresh_private_messages)
-                else:
-                    dt_call(self.refresh_group_messages)
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
-            finally:
-                try:
-                    os.unlink(path)
-                except Exception:
-                    pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def play_voice(self, msg):
-        storage_path = msg.get("voice_storage_path")
-        if not storage_path:
-            self.set_main_status(TR("ملف الرسالة الصوتية غير موجود."))
-            return
-        url = voice_download_url(storage_path)
-        dest = os.path.join(self.user_data_dir, f"play_{uuid.uuid4().hex[:8]}.audio")
-        self.set_main_status(TR("جاري تحميل الرسالة الصوتية..."))
-
-        def worker():
-            try:
-                download_file(
-                    url, dest,
-                    extra_headers={
-                        "apikey": SUPABASE_KEY,
-                        "Authorization": f"Bearer {self.access_token}",
-                    },
-                )
-                dt_call(self.start_playing, dest)
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def start_playing(self, path):
-        self.set_main_status(TR("جاري تشغيل الرسالة الصوتية..."))
-        try:
-            sound = SoundLoader.load(path)
-            if sound:
-                sound.play()
-            self.set_main_status("")
-        except Exception as exc:
-            self.set_main_status(str(exc)[:200])
-
-    # ========================================================
-    # الإعدادات + التحديث التلقائي + الخروج
-    # ========================================================
-
-    def build_settings_view(self):
-        root = BoxLayout(orientation="vertical", spacing=8, padding=12)
-
-        root.add_widget(ui_label(f"{TR('المستخدم: ')}{self.username or self.display_name}",
-                                 bold=True, size_hint_y=None, height=34))
-
-        root.add_widget(ui_label(f"{TR('اللغة')} / Language", size_hint_y=None, height=28))
-        self.lang_spinner = Spinner(
-            text="العربية" if get_language() == "ar" else "English",
-            values=("العربية", "English"),
-            size_hint_y=None, height=44,
-        )
-        self.lang_spinner.bind(text=self.on_language_changed)
-        root.add_widget(self.lang_spinner)
-
-        root.add_widget(ui_label(TR("مفتاح API") + " (Pixeldrain)", size_hint_y=None, height=28))
-        self.pixeldrain_input = ui_input(multiline=False, size_hint_y=None, height=44)
-        self.pixeldrain_input.text = self.store.get("pixeldrain_api_key") or ""
-        root.add_widget(self.pixeldrain_input)
-        save_key_btn = ui_button(TR("حفظ"), size_hint_y=None, height=44)
-        save_key_btn.bind(on_press=self.save_pixeldrain_key)
-        root.add_widget(save_key_btn)
-
-        update_btn = ui_button(
+        update_btn = self.button(
             f"{TR('التحقق من التحديثات')} (v{APP_VERSION})",
-            size_hint_y=None, height=50
+            self.manual_check_update, big=True,
         )
-        update_btn.bind(on_press=self.check_updates)
-        root.add_widget(update_btn)
+        container.addView(update_btn, self.params(-1, -2))
 
-        logout_btn = ui_button(TR("تسجيل الخروج"), size_hint_y=None, height=50)
-        logout_btn.bind(on_press=self.do_logout)
-        root.add_widget(logout_btn)
-        return root
+        logout_btn = self.button(TR("تسجيل الخروج"), self.do_logout, big=True)
+        container.addView(logout_btn, self.params(-1, -2))
 
-    def on_language_changed(self, spinner, text):
-        lang = "en" if text == "English" else "ar"
-        set_language(lang)
-        self.store.set("app_language", lang)
+    def toggle_language(self):
+        new_lang = "en" if get_language() == "ar" else "ar"
+        set_language(new_lang)
+        self.store.set("app_language", new_lang)
+        self.toast(TR("تم حفظ اللغة"))
+        self.replace_content(self.build_settings)
 
-    def save_pixeldrain_key(self, *args):
-        key = (self.pixeldrain_input.text or "").strip()
+    def save_pixeldrain_key(self):
+        key = (self.pixeldrain_input.getText().toString() or "").strip()
         if key:
             self.store.set("pixeldrain_api_key", key)
         else:
             self.store.delete("pixeldrain_api_key")
-        self.set_main_status(TR("تم الحفظ"))
+        self.toast(TR("تم الحفظ"))
+
+    def manual_check_update(self):
+        self.toast(TR("فحص التحديثات"))
+        self.check_and_show_update(automatic=False)
 
     def auto_check_update(self):
-        threading.Thread(target=self._auto_update_worker, daemon=True).start()
+        self.check_and_show_update(automatic=True)
 
-    def _auto_update_worker(self):
-        try:
-            manifest = check_for_update()
-        except Exception:
-            return
-        if manifest:
-            dt_call(self.after_check_updates, manifest, automatic=True)
+    def check_and_show_update(self, automatic=True):
+        def work():
+            try:
+                manifest = check_for_update()
+            except Exception:
+                return
+            if manifest:
+                self.run_on_ui(lambda: self.show_update_dialog(manifest))
+            elif not automatic:
+                self.toast(TR("أنت تستخدم أحدث إصدار بالفعل (") + APP_VERSION + ")")
+
+        threading.Thread(target=work, daemon=True).start()
 
     def evaluate_update_grace(self, manifest):
-        """نفس منطق الويندوز: تسجيل أول ظهور للإصدار، وبعد مهلة grace_days
-        يصبح التحديث إجبارياً."""
         tracking = self.store.get("update_tracking") or {}
         now_ts = int(time.time())
         if tracking.get("version") != manifest.get("version") or not tracking.get("first_seen"):
-            tracking = {"version": manifest.get("version"), "first_seen": now_ts}
+            tracking = {
+                "version": manifest.get("version"),
+                "first_seen": now_ts,
+            }
             self.store.set("update_tracking", tracking)
         grace_days = int(manifest.get("grace_days") or 3)
         return now_ts - tracking["first_seen"] >= grace_days * 86400
 
-    def check_updates(self, *args):
-        self.set_main_status(TR("فحص التحديثات"))
-
-        def worker():
-            try:
-                manifest = check_for_update()
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(
-                    f"{TR('تعذر فحص التحديثات:')}\n{str(exc)[:100]}"
-                ))
-                return
-            dt_call(self.after_check_updates, manifest, automatic=False)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def after_check_updates(self, manifest, automatic=False):
-        if not manifest:
-            if not automatic:
-                self.set_main_status(TR("أنت تستخدم أحدث إصدار بالفعل (") + APP_VERSION + ")")
-            return
+    def show_update_dialog(self, manifest):
         mandatory = self.evaluate_update_grace(manifest)
-        new_ver = manifest.get("version", "?")
-        box = BoxLayout(orientation="vertical", spacing=8, padding=8)
-        popup = Popup(
-            title=display_text(
-                f"{TR('تحديث إجباري مطلوب - Star Chat (') if mandatory else TR('تحديث جديد متوفر - Star Chat (')}{new_ver})"
-            ),
-            content=box, size_hint=(0.95, 0.6),
-            auto_dismiss=not mandatory,
+        new_ver = manifest.get("version", "؟")
+        title = (
+            f"{TR('تحديث إجباري مطلوب - Star Chat (') if mandatory else TR('تحديث جديد متوفر - Star Chat (')}{new_ver})"
         )
-        notes = ui_label(
-            (manifest.get("changelog") or "")[:400]
-            + ("" if mandatory else "\n\n"
-               + TR("التذكير لاحقاً")),
-            size_hint_y=None, height=150
+        builder = J["AlertDialogBuilder"](self.activity)
+        builder.setTitle(title)
+        builder.setMessage(manifest.get("changelog") or "")
+        builder.setCancelable(not mandatory)
+        builder.setPositiveButton(
+            TR("التحديث الآن"),
+            PyDialogClickListener(lambda which: self.install_update(manifest)),
         )
-        box.add_widget(notes)
-        update_now = ui_button(TR("التحديث الآن"), size_hint_y=None, height=54)
-        update_now.bind(on_press=lambda inst: (
-            popup.dismiss(),
-            self.install_update(manifest),
-        ))
-        box.add_widget(update_now)
         if not mandatory:
-            later = ui_button(TR("التذكير لاحقاً"), size_hint_y=None, height=50)
-            later.bind(on_press=lambda inst: popup.dismiss())
-            box.add_widget(later)
-        else:
-            # الإجباري: إذا أُغلقت النافذة ب أي طريقة تعاود الظهور فوراً
-            def on_forced_close(*a):
-                Clock.schedule_once(lambda dt: self.after_check_updates(
-                    manifest, automatic=True), 1
+            builder.setNegativeButton(
+                TR("التذكير لاحقاً"),
+                PyDialogClickListener(lambda which: None),
+            )
+        dialog = builder.create()
+        if mandatory:
+            dialog.setOnDismissListener(self.forced_dismiss_listener(manifest))
+        dialog.show()
+
+    def forced_dismiss_listener(self, manifest):
+        class Listener(PythonJavaClass):
+            __javainterfaces__ = ["android/content/DialogInterface$OnDismissListener"]
+
+            def __init__(self, outer):
+                super().__init__()
+                self.outer = outer
+
+            @java_method("(Landroid/content/DialogInterface;)V")
+            def onDismiss(self, dialog):
+                time.sleep(1)
+                self.outer.run_on_ui(
+                    lambda: self.outer.show_update_dialog(manifest)
                 )
-            popup.bind(on_dismiss=on_forced_close)
-        popup.open()
+        return Listener(self)
 
     def install_update(self, manifest):
         apk_url = manifest.get("apk_url") or ""
         if not apk_url:
-            self.set_main_status(TR("تعذر فحص التحديثات:") + " no apk_url")
+            self.toast(TR("تعذر فحص التحديثات:") + " no apk_url")
             return
-        self.set_main_status(TR("جاري تنزيل الإصدار الجديد ") + manifest.get("version", ""))
-        if not ANDROID:
-            self.set_main_status(TR("التثبيت التلقائي متاح على أندرويد فقط"))
-            return
+        self.toast(TR("جاري تنزيل الإصدار الجديد ") + manifest.get("version", ""))
 
-        def worker():
+        def work():
             try:
-                self.enqueue_download_and_install(apk_url, manifest)
-            except Exception as exc:
-                dt_call(lambda: self.set_main_status(str(exc)[:200]))
+                context = self.activity
+                dm = context.getSystemService(
+                    context.DOWNLOAD_SERVICE
+                )
+                request = J["DownloadRequest"](J["Uri"].parse(apk_url))
+                request.setTitle("Star Chat Update")
+                request.setNotificationVisibility(3)  # VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                request.setDestinationInExternalPublicDir(
+                    J["Environment"].DIRECTORY_DOWNLOADS,
+                    "StarChat-Update.apk",
+                )
+                request.setMimeType(
+                    "application/vnd.android.package-archive"
+                )
+                download_id = dm.enqueue(request)
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def enqueue_download_and_install(self, apk_url, manifest):
-        PythonActivity = autoclass("org.kivy.android.PythonActivity")
-        Context = autoclass("android.content.Context")
-        DownloadManager = autoclass("android.app.DownloadManager")
-        Request = autoclass("android.app.DownloadManager.Request")
-        Environment = autoclass("android.os.Environment")
-        Intent = autoclass("android.content.Intent")
-        java_uri = autoclass("android.net.Uri")
-
-        context = PythonActivity.mActivity
-        dm = context.getSystemService(Context.DOWNLOAD_SERVICE)
-        request = Request(java_uri.parse(apk_url))
-        request.setTitle("Star Chat Update")
-        request.setNotificationVisibility(Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-        request.setDestinationInExternalPublicDir(
-            Environment.DIRECTORY_DOWNLOADS, "StarChat-Update.apk"
-        )
-        request.setMimeType("application/vnd.android.package-archive")
-        download_id = dm.enqueue(request)
-
-        deadline = time.time() + 600
-        while time.time() < deadline:
-            query = autoclass("android.app.DownloadManager.Query")()
-            query.setFilterById(download_id)
-            cursor = dm.query(query)
-            if cursor.moveToFirst():
-                status = cursor.getInt(cursor.getColumnIndex("status"))
-                if status == DownloadManager.STATUS_SUCCESSFUL:
-                    break
-                if status == DownloadManager.STATUS_FAILED:
+                deadline = time.time() + 600
+                done = False
+                while time.time() < deadline:
+                    query = J["DownloadQuery"]()
+                    query.setFilterById(download_id)
+                    cursor = dm.query(query)
+                    if cursor.moveToFirst():
+                        status = cursor.getInt(
+                            cursor.getColumnIndex("status")
+                        )
+                        if status == 8:  # STATUS_SUCCESSFUL
+                            done = True
+                            cursor.close()
+                            break
+                        if status == 16:  # STATUS_FAILED
+                            cursor.close()
+                            raise Exception(TR("فشل تنزيل الملف"))
+                    cursor.close()
+                    time.sleep(2)
+                if not done:
                     raise Exception(TR("فشل تنزيل الملف"))
-            cursor.close()
-            time.sleep(2)
-        else:
-            raise Exception(TR("تعذر فحص التحديثات:") + " timeout")
 
-        uri = dm.getUriForDownloadedId(download_id)
-        intent = Intent(Intent.ACTION_INSTALL_PACKAGE)
-        intent.setData(uri)
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(intent)
-        dt_call(lambda: self.set_main_status(TR("ثبّت التحديث من النافذة الظاهرة")))
+                uri = dm.getUriForDownloadedId(download_id)
+                intent = J["Intent"](Intent_ACTION_INSTALL_PACKAGE)
+                intent.setData(uri)
+                intent.addFlags(1)  # FLAG_GRANT_READ_URI_PERMISSION
+                intent.addFlags(0x10000000)  # FLAG_ACTIVITY_NEW_TASK
+                context.startActivity(intent)
+                self.toast(TR("ثبّت التحديث من النافذة الظاهرة"))
+            except Exception as exc:
+                self.run_on_ui(lambda: self.toast(str(exc)[:160]))
 
-    def do_logout(self, *args):
+        thread_safe(work)
+
+    def do_logout(self):
         if self.group_realtime:
             self.group_realtime.stop()
         if self.private_realtime:
             self.private_realtime.stop()
-        if self.poll_timer:
-            self.poll_timer.cancel()
         self.store.clear_session()
-        self.access_token = None
         self.api = None
-        self.root_manager.switch_to(self.login_screen)
-        self.set_status(TR("تم تسجيل الخروج"))
+        self.access_token = None
+        self.run_on_ui(self.build_login)
+        self.toast(TR("تم تسجيل الخروج"))
 
-    def on_stop(self):
-        if self.group_realtime:
-            self.group_realtime.stop()
-        if self.private_realtime:
-            self.private_realtime.stop()
-        if self.recording:
-            try:
-                self.recorder.stop()
-                self.recorder.release()
-            except Exception:
-                pass
+
+Intent_ACTION_INSTALL_PACKAGE = "android.intent.action.INSTALL_PACKAGE"
+
+
+def safe_call(fn):
+    try:
+        fn()
+    except Exception:
+        pass
+
+
+def thread_safe(fn):
+    threading.Thread(target=safe_call, args=(fn,), daemon=True).start()
 
 
 if __name__ == "__main__":
-    Window.softinput_mode = "below_target"
-    StarChatApp().run()
+    if ANDROID:
+        load_java()
+        app = StarChatNative()
+        # ربط نتيجة منتقي الملفات
+        def on_activity_result(request_code, result_code, intent):
+            if request_code != PICK_FILE_REQUEST_CODE:
+                return
+            if result_code != RESULT_OK or intent is None:
+                return
+            try:
+                uri = intent.getData()
+            except Exception:
+                uri = None
+            if uri is not None:
+                thread_safe(lambda: app.handle_picked_uri(uri))
+
+        android_activity.bind(on_activity_result=on_activity_result)
+        app.start()
+    else:
+        print("Star Chat Android: this build runs on Android only.")
