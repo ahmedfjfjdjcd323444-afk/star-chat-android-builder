@@ -19,7 +19,7 @@ import requests
 
 from _translations import TRANSLATIONS
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 SUPABASE_URL = "https://kezomrwxuvbinvpwtnmo.supabase.co"
 SUPABASE_KEY = "sb_publishable_aMco30LOD-YdTuOL1Denyw_NojYcytk"

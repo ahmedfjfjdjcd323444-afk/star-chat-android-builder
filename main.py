@@ -29,6 +29,7 @@ from kivy.core.audio import SoundLoader
 
 from starchat_backend import (
     APP_VERSION,
+    extract_file_url as backend_extract_file_url,
     SUPABASE_URL,
     SUPABASE_KEY,
     SettingsStore,
@@ -66,12 +67,18 @@ from starchat_backend import (
 )
 
 try:
-    from jnius import autoclass
+    from jnius import autoclass, jarray
     from android.permissions import request_permissions, Permission
+    from android import activity as android_activity
     ANDROID = True
 except Exception:
     autoclass = None
+    jarray = None
+    android_activity = None
     ANDROID = False
+
+PICK_FILE_REQUEST_CODE = 4213
+RESULT_OK = -1
 
 
 def dt_call(callback, *args):
@@ -320,6 +327,8 @@ class StarChatApp(App):
         dt_call(self.refresh_group_messages)
         self.start_group_realtime()
         self.start_polling()
+        # فحص التحديثات تلقائياً عند الدخول (نفس آلية نسخة الويندوز)
+        Clock.schedule_once(lambda dt: self.auto_check_update(), 6)
 
     def build_main_screen(self):
         screen = Screen(name="main")
@@ -425,6 +434,9 @@ class StarChatApp(App):
             self.group_send = ui_button(TR("إرسال"), size_hint_x=None, width=90)
             self.group_send.bind(on_press=self.send_group_message)
             row.add_widget(self.group_send)
+        attach = ui_button("📎 ملف", size_hint_x=None, width=100)
+        attach.bind(on_press=self.on_attach_file)
+        row.add_widget(attach)
         mic = ui_button("🎙 تسجيل", size_hint_x=None, width=110)
         mic.bind(on_press=self.toggle_recording)
         row.add_widget(mic)
@@ -779,6 +791,177 @@ class StarChatApp(App):
         threading.Thread(target=worker, daemon=True).start()
 
     # ========================================================
+    # إرفاق الملفات (Storage Access Framework - مثل الويندوز تماماً)
+    # ========================================================
+
+    def on_attach_file(self, *args):
+        if not ANDROID or not self.api:
+            self.set_main_status(TR("الإرفاق متاح على أندرويد بعد تسجيل الدخول"))
+            return
+        try:
+            Intent = autoclass("android.content.Intent")
+            String = autoclass("java.lang.String")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+
+            def on_result(request_code, result_code, intent):
+                if request_code != PICK_FILE_REQUEST_CODE:
+                    return
+                if result_code != RESULT_OK or intent is None:
+                    return
+                try:
+                    uri = intent.getData()
+                except Exception:
+                    uri = None
+                if uri is not None:
+                    Clock.schedule_once(lambda dt: self.copy_picked_uri(uri), 0)
+
+            android_activity.bind(on_activity_result=on_result)
+
+            chooser_intent = Intent.createChooser(
+                Intent(Intent.ACTION_GET_CONTENT).setType("*/*"),
+                String("اختر ملفاً للإرفاق"),
+            )
+            PythonActivity.mActivity.startActivityForResult(
+                chooser_intent, PICK_FILE_REQUEST_CODE
+            )
+        except Exception as exc:
+            self.set_main_status(f"{TR('فشل فتح منتقي الملفات')}: {str(exc)[:100]}")
+
+    def copy_picked_uri(self, uri):
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            OpenableColumns = autoclass("android.provider.OpenableColumns")
+            resolver = PythonActivity.mActivity.getContentResolver()
+
+            file_name = None
+            file_size = -1
+            try:
+                cursor = resolver.query(uri, None, None, None, None)
+                if cursor is not None and cursor.moveToFirst():
+                    name_idx = cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME
+                    )
+                    if name_idx >= 0:
+                        file_name = cursor.getString(name_idx)
+                    size_idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if size_idx >= 0:
+                        file_size = cursor.getLong(size_idx)
+                    cursor.close()
+            except Exception:
+                pass
+            if not file_name:
+                file_name = f"file_{uuid.uuid4().hex[:6]}"
+
+            local_path = os.path.join(
+                self.user_data_dir,
+                f"attach_{uuid.uuid4().hex[:6]}_{file_name}"
+            )
+            stream = resolver.openInputStream(uri)
+            with open(local_path, "wb") as out:
+                buf = jarray("b")(64 * 1024)
+                while True:
+                    read_len = stream.read(buf)
+                    if read_len <= 0:
+                        break
+                    out.write(bytes(buf[:read_len]))
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+            real_size = os.path.getsize(local_path)
+            self.upload_attachment(local_path, file_name, real_size)
+        except Exception as exc:
+            self.set_main_status(f"{TR('فشل رفع الملف')}:\n{str(exc)[:160]}")
+
+    def upload_attachment(self, local_path, file_name, file_size):
+        is_private = self.content_manager.current == "chat"
+        if is_private and not self.current_friend:
+            return
+        self.set_main_status(
+            f"{TR('جاري رفع الملف: ')}{file_name} ({format_file_size(file_size)})"
+        )
+        reply_payload = dict(self.get_reply_payload())
+        dt_call(self.clear_reply)
+        access_token = self.access_token
+        friend_id = (
+            self.current_friend["friend_id"] if is_private else None
+        )
+
+        def worker():
+            try:
+                url, service, zipped = upload_file_for_starchat(
+                    local_path, access_token=access_token
+                )
+                payload = {
+                    "sender_id": self.user_id,
+                    "message_type": "file",
+                    "message_text": file_name,
+                    "file_name": file_name,
+                    "file_size": file_size,
+                    "file_url": url,
+                    "file_storage": service,
+                    "file_zipped": bool(zipped),
+                }
+                if reply_payload:
+                    payload.update(reply_payload)
+                if is_private:
+                    payload["recipient_id"] = friend_id
+                    table = "private_messages"
+                else:
+                    table = "messages"
+                self.api.call("POST", table, {}, payload,
+                              "return=representation")
+                dt_call(self.set_main_status, TR("تم إرسال الملف بنجاح"))
+                if is_private:
+                    dt_call(self.refresh_private_messages)
+                else:
+                    dt_call(self.refresh_group_messages)
+            except Exception as exc:
+                dt_call(lambda: self.set_main_status(str(exc)[:200]))
+            finally:
+                try:
+                    os.unlink(local_path)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def download_file_message(self, msg):
+        url = backend_extract_file_url(msg.get("file_url"))
+        if not url:
+            self.set_main_status(TR("رابط الملف غير موجود."))
+            return
+        file_name = msg.get("file_name") or "ملف"
+        extra_headers = None
+        if (msg.get("file_storage") == "supabase") and self.access_token:
+            extra_headers = {
+                "apikey": SUPABASE_KEY,
+                "Authorization": f"Bearer {self.access_token}",
+            }
+        try:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            dest_dir = PythonActivity.mActivity.getExternalFilesDir(None)
+            dest = os.path.join(
+                dest_dir.toString(), "Downloads", file_name
+            )
+        except Exception:
+            dest = os.path.join(self.user_data_dir, file_name)
+        self.set_main_status(TR("جاري تنزيل الملف..."))
+
+        def worker():
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                download_file(url, dest, extra_headers=extra_headers)
+                dt_call(lambda: self.set_main_status(
+                    f"{TR('تم تنزيل الملف إلى:')}\n{dest}"
+                ))
+            except Exception as exc:
+                dt_call(lambda: self.set_main_status(str(exc)[:200]))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ========================================================
     # الرد على رسالة
     # ========================================================
 
@@ -834,6 +1017,9 @@ class StarChatApp(App):
         if msg.get("message_type") == "voice":
             options.append((TR("استماع إلى الرسالة الصوتية"),
                             lambda: self.play_voice(msg)))
+        if msg.get("message_type") == "file":
+            options.append((TR("تنزيل الملف"),
+                            lambda: self.download_file_message(msg)))
 
         if private and msg.get("sender_id") == self.user_id:
             options.append((TR("حذف للجميع"), lambda: self.delete_message(msg, everyone=True)))
@@ -1085,6 +1271,28 @@ class StarChatApp(App):
             self.store.delete("pixeldrain_api_key")
         self.set_main_status(TR("تم الحفظ"))
 
+    def auto_check_update(self):
+        threading.Thread(target=self._auto_update_worker, daemon=True).start()
+
+    def _auto_update_worker(self):
+        try:
+            manifest = check_for_update()
+        except Exception:
+            return
+        if manifest:
+            dt_call(self.after_check_updates, manifest, automatic=True)
+
+    def evaluate_update_grace(self, manifest):
+        """نفس منطق الويندوز: تسجيل أول ظهور للإصدار، وبعد مهلة grace_days
+        يصبح التحديث إجبارياً."""
+        tracking = self.store.get("update_tracking") or {}
+        now_ts = int(time.time())
+        if tracking.get("version") != manifest.get("version") or not tracking.get("first_seen"):
+            tracking = {"version": manifest.get("version"), "first_seen": now_ts}
+            self.store.set("update_tracking", tracking)
+        grace_days = int(manifest.get("grace_days") or 3)
+        return now_ts - tracking["first_seen"] >= grace_days * 86400
+
     def check_updates(self, *args):
         self.set_main_status(TR("فحص التحديثات"))
 
@@ -1096,34 +1304,49 @@ class StarChatApp(App):
                     f"{TR('تعذر فحص التحديثات:')}\n{str(exc)[:100]}"
                 ))
                 return
-            dt_call(self.after_check_updates, manifest)
+            dt_call(self.after_check_updates, manifest, automatic=False)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def after_check_updates(self, manifest):
+    def after_check_updates(self, manifest, automatic=False):
         if not manifest:
-            self.set_main_status(TR("أنت تستخدم أحدث إصدار بالفعل (") + APP_VERSION + ")")
+            if not automatic:
+                self.set_main_status(TR("أنت تستخدم أحدث إصدار بالفعل (") + APP_VERSION + ")")
             return
+        mandatory = self.evaluate_update_grace(manifest)
         new_ver = manifest.get("version", "?")
         box = BoxLayout(orientation="vertical", spacing=8, padding=8)
-        popup = Popup(title=display_text(
-            f"{TR('تحديث جديد متوفر - Star Chat (')}{new_ver})"),
-            content=box, size_hint=(0.9, 0.5)
+        popup = Popup(
+            title=display_text(
+                f"{TR('تحديث إجباري مطلوب - Star Chat (') if mandatory else TR('تحديث جديد متوفر - Star Chat (')}{new_ver})"
+            ),
+            content=box, size_hint=(0.95, 0.6),
+            auto_dismiss=not mandatory,
         )
         notes = ui_label(
-            (manifest.get("changelog") or "")[:400],
-            size_hint_y=None, height=110
+            (manifest.get("changelog") or "")[:400]
+            + ("" if mandatory else "\n\n"
+               + TR("التذكير لاحقاً")),
+            size_hint_y=None, height=150
         )
         box.add_widget(notes)
-        update_now = ui_button(TR("التحديث الآن"), size_hint_y=None, height=50)
+        update_now = ui_button(TR("التحديث الآن"), size_hint_y=None, height=54)
         update_now.bind(on_press=lambda inst: (
             popup.dismiss(),
             self.install_update(manifest),
         ))
         box.add_widget(update_now)
-        later = ui_button(TR("التذكير لاحقاً"), size_hint_y=None, height=50)
-        later.bind(on_press=lambda inst: popup.dismiss())
-        box.add_widget(later)
+        if not mandatory:
+            later = ui_button(TR("التذكير لاحقاً"), size_hint_y=None, height=50)
+            later.bind(on_press=lambda inst: popup.dismiss())
+            box.add_widget(later)
+        else:
+            # الإجباري: إذا أُغلقت النافذة ب أي طريقة تعاود الظهور فوراً
+            def on_forced_close(*a):
+                Clock.schedule_once(lambda dt: self.after_check_updates(
+                    manifest, automatic=True), 1
+                )
+            popup.bind(on_dismiss=on_forced_close)
         popup.open()
 
     def install_update(self, manifest):

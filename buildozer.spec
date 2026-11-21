@@ -5,7 +5,7 @@ package.domain = com.ahmedgroup.starchat
 package.exclusive = True
 source.dir = .
 source.include_exts = py
-version = 1.0.0
+version = 1.0.1
 
 requirements = python3,kivy==2.2.1,requests,urllib3,websocket-client,pyjnius,android,arabic-reshaper,python-bidi,six
 
