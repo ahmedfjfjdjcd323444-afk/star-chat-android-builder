@@ -34,7 +34,29 @@ jobs:
       - name: Install buildozer + cython
         run: |
           pip install --upgrade pip setuptools wheel
-          pip install buildozer cython==0.29.36
+          pip install buildozer==1.6.0 cython==0.29.36
+          # buildozer installs the HIGHEST build-tools version listed by
+          # sdkmanager, which currently resolves to build-tools;38.0.0rc1 -
+          # an RC package Google has pulled from the repository, so the
+          # install fails ("Failed to find package build-tools;38.0.0rc1"),
+          # no build-tools dir exists and the aidl check dies
+          # ("Aidl not found, please install it.").
+          # Patch buildozer to prefer stable (non-prerelease) versions.
+          python - <<'EOF'
+          import pathlib
+          import buildozer.targets.android as m
+          p = pathlib.Path(m.__file__)
+          s = p.read_text()
+          old = "latest_v_build_tools = sorted(available_v_build_tools)[-1]"
+          new = (
+              "_stable_bt = [v for v in available_v_build_tools"
+              " if not (v.pre or v.dev or v.post)]\n"
+              "        latest_v_build_tools = sorted(_stable_bt or available_v_build_tools)[-1]"
+          )
+          assert s.count(old) == 1, "buildozer patch target not found"
+          p.write_text(s.replace(old, new))
+          print("buildozer patched: stable build-tools only")
+          EOF
 
       - name: Build APK (debug)
         run: |
