@@ -545,7 +545,9 @@ def upload_voice_to_supabase(access_token, file_path, storage_path):
             headers={
                 "apikey": SUPABASE_KEY,
                 "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/octet-stream",
+                # صيغة التسجيل m4a (AAC) — يجب أن يكون MIME ضمن
+                # القائمة المسموحة للمخزن وإلا يرفضه (InvalidMimeType)
+                "Content-Type": "audio/mp4",
                 "Content-Length": str(size),
                 "x-upsert": "false",
                 "User-Agent": f"StarChat-Android/{APP_VERSION}",
